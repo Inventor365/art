@@ -380,6 +380,8 @@ cc_defaults {
         "mirror/var_handle.cc",
         "monitor.cc",
         "monitor_objects_stack_visitor.cc",
+        "native/dalvik_system_ArtHookBridge.cc",
+        "rom_hook.cc",
         "native/dalvik_system_BaseDexClassLoader.cc",
         "native/dalvik_system_DexFile.cc",
         "native/dalvik_system_VMDebug.cc",
