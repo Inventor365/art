@@ -1819,8 +1819,6 @@ void JitCodeCache::GetProfiledMethods(const std::set<std::string>& dex_base_loca
   ScopedTrace trace(__FUNCTION__);
   Thread* self = Thread::Current();
 
-  // Preserve class loaders to prevent unloading while we're processing
-  // ArtMethods.
   VariableSizedHandleScope handles(self);
   Runtime::Current()->GetClassLinker()->GetClassLoaders(self, &handles);
 
@@ -1833,99 +1831,81 @@ void JitCodeCache::GetProfiledMethods(const std::set<std::string>& dex_base_loca
   WaitUntilInlineCacheAccessible(self);
 
   SafeMap<ArtMethod*, ProfilingInfo*> profiling_infos;
-  std::vector<ArtMethod*> copies;
   {
     MutexLock mu(self, *Locks::jit_lock_);
     profiling_infos = profiling_infos_;
-    ReaderMutexLock mu2(self, *Locks::jit_mutator_lock_);
-    for (const auto& entry : method_code_map_) {
-      copies.push_back(entry.second);
-    }
   }
-  for (ArtMethod* method : copies) {
-    auto it = profiling_infos.find(method);
-    ProfilingInfo* info = (it == profiling_infos.end()) ? nullptr : it->second;
+  for (const auto [method, info] : profiling_infos) {
+    self->AllowThreadSuspension();
+
     const DexFile* dex_file = method->GetDexFile();
     const std::string base_location = DexFileLoader::GetBaseLocation(dex_file->GetLocation());
     if (!ContainsElement(dex_base_locations, base_location)) {
       // Skip dex files which are not profiled.
       continue;
     }
+
+    const void* entry_point = method->GetEntryPointFromQuickCompiledCode();
+    if (ContainsPc(entry_point) &&
+        CodeInfo::IsBaseline(
+            OatQuickMethodHeader::FromEntryPoint(entry_point)->GetOptimizedCodeInfoPtr()) &&
+        (ProfilingInfo::GetOptimizeThreshold() - info->GetBaselineHotnessCount()) <
+            inline_cache_threshold) {
+      continue;
+    }
+
     std::vector<ProfileMethodInfo::ProfileInlineCache> inline_caches;
 
-    if (info != nullptr) {
-      // If the method is still baseline compiled and doesn't meet the inline cache threshold, don't
-      // save the inline caches because they might be incomplete.
-      // Although we don't deoptimize for incomplete inline caches in AOT-compiled code, inlining
-      // leads to larger generated code.
-      // If the inline cache is empty the compiler will generate a regular invoke virtual/interface.
-      const void* entry_point = method->GetEntryPointFromQuickCompiledCode();
-      if (ContainsPc(entry_point) &&
-          CodeInfo::IsBaseline(
-              OatQuickMethodHeader::FromEntryPoint(entry_point)->GetOptimizedCodeInfoPtr()) &&
-          (ProfilingInfo::GetOptimizeThreshold() - info->GetBaselineHotnessCount()) <
-              inline_cache_threshold) {
-        methods.emplace_back(/*ProfileMethodInfo*/
-            MethodReference(dex_file, method->GetDexMethodIndex()), inline_caches);
-        continue;
+    for (size_t i = 0; i < info->number_of_inline_caches_; ++i) {
+      std::vector<TypeReference> profile_classes;
+      const InlineCache& cache = info->GetInlineCaches()[i];
+      ArtMethod* caller = info->GetMethod();
+      bool is_missing_types = false;
+      for (size_t k = 0; k < InlineCache::kIndividualCacheSize; k++) {
+        mirror::Class* cls = cache.classes_[k].Read();
+        if (cls == nullptr) {
+          break;
+        }
+
+        if (!cls->IsBootStrapClassLoaded() &&
+            caller->GetClassLoader() != cls->GetClassLoader()) {
+          is_missing_types = true;
+          continue;
+        }
+
+        const DexFile* class_dex_file = nullptr;
+        dex::TypeIndex type_index;
+
+        if (cls->GetDexCache() == nullptr) {
+          DCHECK(cls->IsArrayClass()) << cls->PrettyClass();
+          class_dex_file = dex_file;
+          type_index = cls->FindTypeIndexInOtherDexFile(*dex_file);
+        } else {
+          class_dex_file = &(cls->GetDexFile());
+          type_index = cls->GetDexTypeIndex();
+        }
+        if (!type_index.IsValid()) {
+          is_missing_types = true;
+          continue;
+        }
+        if (ContainsElement(dex_base_locations,
+                            DexFileLoader::GetBaseLocation(class_dex_file->GetLocation()))) {
+          profile_classes.emplace_back(/*ProfileMethodInfo::ProfileClassReference*/
+              class_dex_file, type_index);
+        } else {
+          is_missing_types = true;
+        }
       }
-
-      for (size_t i = 0; i < info->number_of_inline_caches_; ++i) {
-        std::vector<TypeReference> profile_classes;
-        const InlineCache& cache = info->GetInlineCaches()[i];
-        ArtMethod* caller = info->GetMethod();
-        bool is_missing_types = false;
-        for (size_t k = 0; k < InlineCache::kIndividualCacheSize; k++) {
-          mirror::Class* cls = cache.classes_[k].Read();
-          if (cls == nullptr) {
-            break;
-          }
-
-          // Check if the receiver is in the boot class path or if it's in the
-          // same class loader as the caller. If not, skip it, as there is not
-          // much we can do during AOT.
-          if (!cls->IsBootStrapClassLoaded() &&
-              caller->GetClassLoader() != cls->GetClassLoader()) {
-            is_missing_types = true;
-            continue;
-          }
-
-          const DexFile* class_dex_file = nullptr;
-          dex::TypeIndex type_index;
-
-          if (cls->GetDexCache() == nullptr) {
-            DCHECK(cls->IsArrayClass()) << cls->PrettyClass();
-            // Make a best effort to find the type index in the method's dex file.
-            // We could search all open dex files but that might turn expensive
-            // and probably not worth it.
-            class_dex_file = dex_file;
-            type_index = cls->FindTypeIndexInOtherDexFile(*dex_file);
-          } else {
-            class_dex_file = &(cls->GetDexFile());
-            type_index = cls->GetDexTypeIndex();
-          }
-          if (!type_index.IsValid()) {
-            // Could be a proxy class or an array for which we couldn't find the type index.
-            is_missing_types = true;
-            continue;
-          }
-          if (ContainsElement(dex_base_locations,
-                              DexFileLoader::GetBaseLocation(class_dex_file->GetLocation()))) {
-            // Only consider classes from the same apk (including multidex).
-            profile_classes.emplace_back(/*ProfileMethodInfo::ProfileClassReference*/
-                class_dex_file, type_index);
-          } else {
-            is_missing_types = true;
-          }
-        }
-        if (!profile_classes.empty()) {
-          inline_caches.emplace_back(/*ProfileMethodInfo::ProfileInlineCache*/
-              cache.dex_pc_, is_missing_types, profile_classes);
-        }
+      if (!profile_classes.empty()) {
+        inline_caches.emplace_back(/*ProfileMethodInfo::ProfileInlineCache*/
+            cache.dex_pc_, is_missing_types, profile_classes);
       }
     }
-    methods.emplace_back(/*ProfileMethodInfo*/
-        MethodReference(dex_file, method->GetDexMethodIndex()), inline_caches);
+
+    if (!inline_caches.empty()) {
+      methods.emplace_back(/*ProfileMethodInfo*/
+          MethodReference(dex_file, method->GetDexMethodIndex()), inline_caches);
+    }
   }
 }
 

@@ -19,6 +19,14 @@
 
 #include "class.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
 #include "art_field.h"
 #include "art_method.h"
 #include "base/array_slice.h"
@@ -614,7 +622,38 @@ inline uint32_t Class::GetReferenceInstanceOffsets() {
 }
 
 inline void Class::SetClinitThreadId(pid_t new_clinit_thread_id) {
-  SetField32Transaction(OFFSET_OF_OBJECT_MEMBER(Class, clinit_thread_id_), new_clinit_thread_id);
+  if (kIsDebugBuild) {
+    static std::once_flag of;
+    auto check_unused_bits = []() {
+      int fd = open("/proc/sys/kernel/pid_max", O_RDONLY);
+      if (fd == -1 && errno == EACCES) {
+        LOG(WARNING) << "Cannot read pid_max";
+        return;
+      }
+      CHECK_NE(fd, -1) << strerror(errno);
+      constexpr int64_t kPidMaxLen = 20;
+      char buf[kPidMaxLen + 1];
+      ssize_t res = read(fd, buf, kPidMaxLen);
+      CHECK_GT(res, 2);
+      buf[res] = '\0';
+      uint32_t pid_max = atoi(buf);
+      CHECK_GE(pid_max, 1024u);
+      CHECK_EQ((pid_max - 1) & kTidUnusedBitsMask, 0u);
+    };
+    std::call_once(of, check_unused_bits);
+  }
+  DCHECK_EQ(uint32_t(new_clinit_thread_id) & kTidUnusedBitsMask, 0u);
+  SetField32Transaction(ClinitThreadIdOffset(), new_clinit_thread_id);
+}
+
+inline pid_t Class::GetClinitThreadId() REQUIRES_SHARED(Locks::mutator_lock_) {
+  DCHECK(IsIdxLoaded() || IsErroneous()) << PrettyClass();
+  uint32_t raw = GetField32Volatile(ClinitThreadIdOffset());
+  if ((raw & kTidUnusedBitsMask) != 0) {
+    DCHECK_NE(GetStatus(), ClassStatus::kInitializing);
+    return 0;
+  }
+  return raw;
 }
 
 template<VerifyObjectFlags kVerifyFlags,
@@ -870,32 +909,38 @@ inline bool Class::DescriptorEquals(std::string_view match) {
 }
 
 inline uint32_t Class::DescriptorHash() {
-  // No read barriers needed, we're reading a chain of constant references for comparison with null
-  // and retrieval of constant primitive data. See `ReadBarrierOption` and `Class::GetDescriptor()`.
-  ObjPtr<mirror::Class> klass = this;
-  uint32_t hash = StartModifiedUtf8Hash();
-  while (klass->IsArrayClass()) {
-    klass = klass->GetComponentType<kDefaultVerifyFlags, kWithoutReadBarrier>();
-    hash = UpdateModifiedUtf8Hash(hash, '[');
-  }
-  if (UNLIKELY(klass->IsProxyClass())) {
-    hash = UpdateHashForProxyClass(hash, klass);
-  } else if (klass->IsPrimitive()) {
-    hash = UpdateModifiedUtf8Hash(hash, Primitive::Descriptor(klass->GetPrimitiveType())[0]);
-  } else {
-    const DexFile& dex_file = klass->GetDexFile();
-    const dex::TypeId& type_id = dex_file.GetTypeId(klass->GetDexTypeIndex());
-    std::string_view descriptor = dex_file.GetTypeDescriptorView(type_id);
-    hash = UpdateModifiedUtf8Hash(hash, descriptor);
-  }
+  uint32_t raw_cached_hash = clinit_thread_id_.load(std::memory_order_relaxed);
 
-  if (kIsDebugBuild) {
-    std::string temp;
-    CHECK_EQ(hash, ComputeModifiedUtf8Hash(GetDescriptor(&temp)));
+  if ((raw_cached_hash & kTidUnusedBitsMask) != 0) {
+    uint32_t cached_hash = ~raw_cached_hash;
+    DCHECK_EQ(cached_hash, ComputeDescriptorHash());
+    return cached_hash;
   }
-
-  return hash;
+  uint32_t result = ComputeDescriptorHash();
+  if (raw_cached_hash == 0 /* field unused */
+      && (result & kTidUnusedBitsMask) != kTidUnusedBitsMask /* can safely be stored */) {
+    uint32_t expected = 0;
+    clinit_thread_id_.compare_exchange_weak(expected, ~result);
+  }
+  return result;
 }
+
+inline void Class::CacheDescriptorHash(uint32_t hash) {
+  if (hash == 0) {
+    DCHECK_EQ(ComputeDescriptorHash() & kTidUnusedBitsMask, kTidUnusedBitsMask);
+  } else {
+    DCHECK_EQ(hash, ComputeDescriptorHash());
+  }
+  uint32_t stored_hash;
+  if ((hash & kTidUnusedBitsMask) != kTidUnusedBitsMask) {
+    stored_hash = ~hash;
+  } else {
+    stored_hash = 0;
+  }
+  SetField32Transaction(ClinitThreadIdOffset(), stored_hash);
+}
+
+inline void Class::CacheDescriptorHash() { CacheDescriptorHash(ComputeDescriptorHash()); }
 
 inline void Class::AssertInitializedOrInitializingInThread(Thread* self) {
   if (kIsDebugBuild && !IsInitialized()) {
@@ -1392,6 +1437,32 @@ ALWAYS_INLINE FLATTEN inline ArtMethod* Class::FindDeclaredClassMethodFast(
     }
   }
   return nullptr;
+}
+
+inline void Class::FixThreadId(Class* class_for_descr) {
+  if (!IsInitialized()) {
+    if (kIsDebugBuild) {
+      ClassStatus s = GetStatus();
+      if (s != ClassStatus::kVerified && s != ClassStatus::kRetryVerificationAtRuntime &&
+          s != ClassStatus::kVerifiedNeedsAccessChecks && s != ClassStatus::kResolved) {
+        LOG(FATAL_WITHOUT_ABORT) << "Unexpected status " << s
+                                 << " when clearing tid: " << GetClinitThreadId();
+        std::string storage;
+        LOG(FATAL) << "\tfor class: " << class_for_descr->GetDescriptor(&storage);
+        return;
+      }
+    }
+    uint32_t raw_cached_hash = clinit_thread_id_.load(std::memory_order_relaxed);
+    if (raw_cached_hash == 0) {
+      uint32_t hash = class_for_descr->ComputeDescriptorHash();
+      if ((hash & kTidUnusedBitsMask) != kTidUnusedBitsMask /* can safely be stored */) {
+        clinit_thread_id_.store(~hash, std::memory_order_relaxed);
+      }
+    } else {
+      DCHECK_NE(raw_cached_hash & kTidUnusedBitsMask, 0u)
+          << " hash = " << raw_cached_hash << " status = " << GetStatus();
+    }
+  }
 }
 
 }  // namespace mirror

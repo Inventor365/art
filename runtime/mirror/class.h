@@ -17,6 +17,7 @@
 #ifndef ART_RUNTIME_MIRROR_CLASS_H_
 #define ART_RUNTIME_MIRROR_CLASS_H_
 
+#include <atomic>
 #include <string_view>
 
 #include "base/bit_utils.h"
@@ -1173,11 +1174,7 @@ class EXPORT MANAGED Class final : public Object {
                                                                bool force_resolve)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
-
-  pid_t GetClinitThreadId() REQUIRES_SHARED(Locks::mutator_lock_) {
-    DCHECK(IsIdxLoaded() || IsErroneous()) << PrettyClass();
-    return GetField32(OFFSET_OF_OBJECT_MEMBER(Class, clinit_thread_id_));
-  }
+  pid_t GetClinitThreadId() REQUIRES_SHARED(Locks::mutator_lock_);
 
   void SetClinitThreadId(pid_t new_clinit_thread_id) REQUIRES_SHARED(Locks::mutator_lock_);
 
@@ -1268,6 +1265,10 @@ class EXPORT MANAGED Class final : public Object {
   bool DescriptorEquals(std::string_view match) REQUIRES_SHARED(Locks::mutator_lock_);
 
   uint32_t DescriptorHash() REQUIRES_SHARED(Locks::mutator_lock_);
+
+  void CacheDescriptorHash(uint32_t hash) REQUIRES_SHARED(Locks::mutator_lock_);
+
+  void CacheDescriptorHash() REQUIRES_SHARED(Locks::mutator_lock_);
 
   const dex::ClassDef* GetClassDef() REQUIRES_SHARED(Locks::mutator_lock_);
 
@@ -1408,6 +1409,8 @@ class EXPORT MANAGED Class final : public Object {
 
   size_t GetProxyThrowsIndex(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_);
 
+  void FixThreadId(Class* class_for_descr) REQUIRES_SHARED(Locks::mutator_lock_);
+
  private:
   template <typename SignatureType>
   static ArtMethod* FindInterfaceMethodWithSignature(ObjPtr<Class> klass,
@@ -1468,6 +1471,8 @@ class EXPORT MANAGED Class final : public Object {
   // Helper to set the status without any validity cheks.
   void SetStatusInternal(ClassStatus new_status)
       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!Roles::uninterruptible_);
+
+  uint32_t ComputeDescriptorHash() REQUIRES_SHARED(Locks::mutator_lock_);
 
   // 'Class' Object Fields
   // Order governed by java field ordering. See art::ClassLinker::LinkFieldsHelper::LinkFields.
@@ -1558,8 +1563,10 @@ class EXPORT MANAGED Class final : public Object {
   // See also object_size_.
   uint32_t class_size_;
 
-  // Tid used to check for recursive <clinit> invocation.
-  pid_t clinit_thread_id_;
+  static constexpr uint32_t kTidExtraBits = 10;
+  static constexpr uint32_t kTidUnusedBitsMask = ~((1 << (32 - kTidExtraBits)) - 1);
+
+  std::atomic<uint32_t> clinit_thread_id_;
   static_assert(sizeof(pid_t) == sizeof(int32_t), "java.lang.Class.clinitThreadId size check");
 
   // ClassDef index in dex file, -1 if no class definition such as an array.

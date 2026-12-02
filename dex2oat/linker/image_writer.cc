@@ -3400,8 +3400,8 @@ void ImageWriter::FixupClass(mirror::Class* orig, mirror::Class* copy) {
     SubtypeCheck<mirror::Class*>::ForceUninitialize(copy);
   }
 
-  // Remove the clinitThreadId. This is required for image determinism.
-  copy->SetClinitThreadId(static_cast<pid_t>(0));
+  copy->FixThreadId(orig);
+
   // We never emit kRetryVerificationAtRuntime, instead we mark the class as
   // resolved and the class will therefore be re-verified at runtime.
   if (orig->ShouldVerifyAtRuntime()) {
