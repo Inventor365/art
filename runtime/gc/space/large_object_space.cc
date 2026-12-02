@@ -18,13 +18,10 @@
 
 #include <sys/mman.h>
 
-#include <cerrno>
-#include <cstring>
 #include <memory>
 
 #include <android-base/logging.h>
 
-#include "base/casts.h"
 #include "base/macros.h"
 #include "base/memory_tool.h"
 #include "base/mutex-inl.h"
@@ -458,64 +455,24 @@ void FreeListSpace::RemoveFreePrev(AllocationInfo* info) {
   free_blocks_.erase(it);
 }
 
-size_t FreeListSpace::FreeList(Thread* self, size_t num_ptrs, mirror::Object** ptrs) {
-  uintptr_t start_madv = 0, end_madv = 0;
-  for (size_t idx = 0; idx < num_ptrs; ++idx) {
-    if (kDebugSpaces) {
-      CHECK(Contains(ptrs[idx]));
-    }
-    mirror::Object* obj = ptrs[idx];
-    AllocationInfo* info = GetAllocationInfoForAddress(reinterpret_cast<uintptr_t>(obj));
-    DCHECK(!info->IsFree());
-    size_t allocation_size = info->ByteSize();
-    uintptr_t obj_start = bit_cast<uintptr_t>(obj);
-    if (obj_start == end_madv) {
-      end_madv += allocation_size;
-    } else {
-      if (start_madv != end_madv) {
-        [[maybe_unused]] int ret =
-            madvise(bit_cast<void*>(start_madv), end_madv - start_madv, MADV_DONTNEED);
-        DCHECK(ret == 0) << strerror(errno);
-      }
-      start_madv = obj_start;
-      end_madv = obj_start + allocation_size;
-    }
-  }
-  if (start_madv != end_madv) {
-    [[maybe_unused]] int ret =
-        madvise(bit_cast<void*>(start_madv), end_madv - start_madv, MADV_DONTNEED);
-    DCHECK(ret == 0) << strerror(errno);
-  }
-
-  MutexLock mu(self, lock_);
-  size_t total = 0;
-  for (size_t idx = 0; idx < num_ptrs; ++idx) {
-    total += FreeLockedNoMadvise(ptrs[idx]);
-  }
-  return total;
-}
-
 size_t FreeListSpace::Free(Thread* self, mirror::Object* obj) {
-  AllocationInfo* info = GetAllocationInfoForAddress(reinterpret_cast<uintptr_t>(obj));
-  const size_t allocation_size = info->ByteSize();
-  [[maybe_unused]] int ret = madvise(obj, allocation_size, MADV_DONTNEED);
-  DCHECK(ret == 0) << strerror(errno);
-  MutexLock mu(self, lock_);
-  return FreeLockedNoMadvise(obj);
-}
-
-size_t FreeListSpace::FreeLockedNoMadvise(mirror::Object* obj) {
   DCHECK(Contains(obj)) << reinterpret_cast<void*>(Begin()) << " " << obj << " "
                         << reinterpret_cast<void*>(End());
   DCHECK_ALIGNED_PARAM(obj, ObjectAlignment());
   AllocationInfo* info = GetAllocationInfoForAddress(reinterpret_cast<uintptr_t>(obj));
-  const size_t allocation_size = info->ByteSize();
   DCHECK(!info->IsFree());
+  const size_t allocation_size = info->ByteSize();
   DCHECK_GT(allocation_size, 0U);
   DCHECK_ALIGNED_PARAM(allocation_size, ObjectAlignment());
+
+  // madvise the pages without lock
+  madvise(obj, allocation_size, MADV_DONTNEED);
   if (kIsDebugBuild) {
-    CheckedCall(mprotect, __FUNCTION__, obj, allocation_size, PROT_NONE);
+    // Can't disallow reads since we use them to find next chunks during coalescing.
+    CheckedCall(mprotect, __FUNCTION__, obj, allocation_size, PROT_READ);
   }
+
+  MutexLock mu(self, lock_);
   info->SetByteSize(allocation_size, true);  // Mark as free.
   // Look at the next chunk.
   AllocationInfo* next_info = info->GetNextInfo();
