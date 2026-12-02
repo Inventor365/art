@@ -1677,21 +1677,23 @@ END art_quick_proxy_invoke_handler
      * Note that this stub writes to xIP0, xIP1, and x0.
      */
 ENTRY art_quick_imt_conflict_trampoline
-    ldr xIP0, [x0, #ART_METHOD_JNI_OFFSET_64]  // Load ImtConflictTable
-    ldr x0, [xIP0]  // Load first entry in ImtConflictTable.
+    ldr xIP0, [x0, #ART_METHOD_JNI_OFFSET_64]
 .Limt_table_iterate:
-    cmp x0, xIP1
-    // Branch if found. Benchmarks have shown doing a branch here is better.
-    beq .Limt_table_found
-    // If the entry is null, the interface method is not in the ImtConflictTable.
-    cbz x0, .Lconflict_trampoline
-    // Iterate over the entries of the ImtConflictTable.
-    ldr x0, [xIP0, #(2 * __SIZEOF_POINTER__)]!
+    ldp x9, x10, [xIP0]
+    cmp x9, xIP1
+    beq .Lhit
+    cbz x9, .Lconflict_trampoline
+
+    ldp x9, x10, [xIP0, #16]
+    cmp x9, xIP1
+    beq .Lhit
+    cbz x9, .Lconflict_trampoline
+
+    add xIP0, xIP0, #32
     b .Limt_table_iterate
-.Limt_table_found:
-    // We successfully hit an entry in the table. Load the target method
-    // and jump to it.
-    ldr x0, [xIP0, #__SIZEOF_POINTER__]
+
+.Lhit:
+    mov x0, x10
     ldr xIP0, [x0, #ART_METHOD_QUICK_CODE_OFFSET_64]
     br xIP0
 .Lconflict_trampoline:
