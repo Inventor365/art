@@ -1393,6 +1393,8 @@ class EXPORT MANAGED Class final : public Object {
 
   // Calculate the index in the fields_ or methods_ arrays a method is located at. This
   // is to be used with the above Get{,OrCreate}...Ids functions.
+  uint32_t GetFieldIndex(ArtField* field)
+      REQUIRES_SHARED(Locks::mutator_lock_);
   size_t GetStaticFieldIdOffset(ArtField* field)
       REQUIRES_SHARED(Locks::mutator_lock_);
   size_t GetInstanceFieldIdOffset(ArtField* field)

@@ -554,7 +554,6 @@ static inline bool IsBackwardBranch(int32_t branch_offset) {
 
 // The arg_offset is the offset to the first input register in the frame.
 void ArtInterpreterToCompiledCodeBridge(Thread* self,
-                                        ArtMethod* caller,
                                         ShadowFrame* shadow_frame,
                                         uint16_t arg_offset,
                                         JValue* result);

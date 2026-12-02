@@ -76,6 +76,9 @@ class Monitor {
   EXPORT static uint32_t GetLockOwnerThreadId(ObjPtr<mirror::Object> obj)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
+  EXPORT static bool IsOwnedByMe(const Thread* self, ObjPtr<mirror::Object> obj)
+      REQUIRES_SHARED(Locks::mutator_lock_);
+
   // NO_THREAD_SAFETY_ANALYSIS for mon->Lock.
   EXPORT static ObjPtr<mirror::Object> MonitorEnter(Thread* thread,
                                                     ObjPtr<mirror::Object> obj,
@@ -147,6 +150,8 @@ class Monitor {
   // Is the monitor currently locked? Debug only, provides no memory ordering guarantees.
   bool IsLocked() REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!monitor_lock_);
 
+  bool IsOwnedByMe(const Thread* self) const REQUIRES_SHARED(Locks::mutator_lock_);
+
   bool HasHashCode() const {
     return hash_code_.load(std::memory_order_relaxed) != 0;
   }
@@ -160,7 +165,7 @@ class Monitor {
   // up to 4 times, and should only abort on 4. Zero means we are only trying once, with the
   // full suspend timeout instead of a quarter.
   // May temporarily drop and reacquire the mutator lock.
-  static void InflateThinLocked(Thread* self,
+  static bool InflateThinLocked(Thread* self,
                                 Handle<mirror::Object> obj,
                                 LockWord lock_word,
                                 uint32_t hash_code,

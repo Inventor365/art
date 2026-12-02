@@ -24,6 +24,7 @@
 #include "base/logging.h"  // For VLOG.
 #include "base/macros.h"
 #include "base/pointer_size.h"
+#include "interpreter/mterp/nterp.h"
 #include "registers_arm64.h"
 #include "runtime_globals.h"
 #include "thread-current-inl.h"
@@ -62,6 +63,13 @@ uintptr_t FaultManager::GetFaultSp(void* context) {
   return mc->sp;
 }
 
+extern "C" HIDDEN void nterp_op_aget();
+static constexpr size_t kNterpAgetAputHandlersSize =
+    (/* aget */ 7 + /* aput */ 7) * interpreter::kNterpHandlerSize;
+static constexpr size_t kNterpDexPcReg = 22;
+static constexpr size_t kNterpRefsReg = 25;
+static constexpr size_t kNterpExportedDexPcOffset = 16;
+
 bool NullPointerHandler::Action([[maybe_unused]] int sig, siginfo_t* info, void* context) {
   uintptr_t fault_address = reinterpret_cast<uintptr_t>(info->si_addr);
   if (!IsValidFaultAddress(fault_address)) {
@@ -80,6 +88,12 @@ bool NullPointerHandler::Action([[maybe_unused]] int sig, siginfo_t* info, void*
   uintptr_t return_pc = mc->pc + 4u;
   if (!IsValidMethod(*sp) || !IsValidReturnPc(sp, return_pc)) {
     return false;
+  }
+
+  if (return_pc - reinterpret_cast<uintptr_t>(nterp_op_aget) < kNterpAgetAputHandlersSize) {
+    uintptr_t* dex_pc_slot =
+        reinterpret_cast<uintptr_t*>(mc->regs[kNterpRefsReg] - kNterpExportedDexPcOffset);
+    *dex_pc_slot = mc->regs[kNterpDexPcReg];
   }
 
   // Push the return PC to the stack and pass the fault address in LR.

@@ -81,6 +81,49 @@ bool Signature::operator==(std::string_view rhs) const {
   return tail == dex_file_->GetTypeDescriptorView(proto_id_->return_type_idx_);
 }
 
+bool Signature::StartsWith(std::string_view rhs) const {
+  if (dex_file_ == nullptr) {
+    return false;
+  }
+  std::string_view tail(rhs);
+  if (tail.empty()) {
+    return true;
+  }
+  if (!tail.starts_with("(")) {
+    return false;
+  }
+  tail.remove_prefix(1);
+  if (tail.empty()) {
+    return true;
+  }
+
+  const TypeList* params = dex_file_->GetProtoParameters(*proto_id_);
+  if (params != nullptr) {
+    for (uint32_t i = 0; i < params->Size(); ++i) {
+      std::string_view param = dex_file_->GetTypeDescriptorView(params->GetTypeItem(i).type_idx_);
+      if (tail.starts_with(param)) {
+        tail.remove_prefix(param.length());
+        if (tail.empty()) {
+          return true;
+        }
+      } else {
+        return param.starts_with(tail);
+      }
+    }
+  }
+
+  if (!tail.starts_with(")")) {
+    return false;
+  }
+  tail.remove_prefix(1);
+  if (tail.empty()) {
+    return true;
+  }
+
+  std::string_view return_type = dex_file_->GetTypeDescriptorView(proto_id_->return_type_idx_);
+  return return_type.starts_with(tail);
+}
+
 std::ostream& operator<<(std::ostream& os, const Signature& sig) {
   return os << sig.ToString();
 }

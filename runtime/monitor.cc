@@ -1056,13 +1056,14 @@ void Monitor::Inflate(Thread* self, Thread* owner, ObjPtr<mirror::Object> obj, i
   }
 }
 
-void Monitor::InflateThinLocked(Thread* self,
+bool Monitor::InflateThinLocked(Thread* self,
                                 Handle<mirror::Object> obj,
                                 LockWord lock_word,
                                 uint32_t hash_code,
                                 int attempt_of_4) {
   DCHECK_EQ(lock_word.GetState(), LockWord::kThinLocked);
   uint32_t owner_thread_id = lock_word.ThinLockOwner();
+  bool result = true;
   if (owner_thread_id == self->GetThreadId()) {
     // We own the monitor, we can easily inflate it.
     Inflate(self, self, obj.Get(), hash_code);
@@ -1083,12 +1084,15 @@ void Monitor::InflateThinLocked(Thread* self,
           lock_word.ThinLockOwner() == owner_thread_id) {
         // Go ahead and inflate the lock.
         Inflate(self, owner, obj.Get(), hash_code);
+      } else {
+        result = false;
       }
       bool resumed = thread_list->Resume(owner, SuspendReason::kInternal);
       DCHECK(resumed);
     }
     self->SetMonitorEnterObject(nullptr);
   }
+  return result;
 }
 
 // Fool annotalysis into thinking that the lock on obj is acquired.
@@ -1167,7 +1171,9 @@ ObjPtr<mirror::Object> Monitor::MonitorEnter(Thread* self,
             continue;  // Go again.
           } else {
             // We'd overflow the recursion count, so inflate the monitor.
-            InflateThinLocked(self, h_obj, lock_word, 0, std::min(inflation_attempt++, 4));
+            [[maybe_unused]] bool unchanged =
+                InflateThinLocked(self, h_obj, lock_word, 0, std::min(inflation_attempt++, 4));
+            DCHECK(unchanged);
           }
         } else {
           if (trylock) {
@@ -1187,10 +1193,9 @@ ObjPtr<mirror::Object> Monitor::MonitorEnter(Thread* self,
             }
           } else {
             contention_count = 0;
-            // No ordering required for initial lockword read. Install rereads it anyway.
-            InflateThinLocked(self, h_obj, lock_word, 0, std::min(inflation_attempt++, 4));
-            // The above can fail without timing out of the owner exits. If that happens on the
-            // last attempt, we retry with attempt = 4.
+            if (!InflateThinLocked(self, h_obj, lock_word, 0, std::min(inflation_attempt++, 4))) {
+              inflation_attempt = 1;
+            }
           }
         }
         continue;  // Start from the beginning.
@@ -1387,6 +1392,28 @@ uint32_t Monitor::GetLockOwnerThreadId(ObjPtr<mirror::Object> obj) {
       // Since we hold a share of the mutator lock, the obj lock cannot be deflated here.
       // Since our caller holds a reference to obj, mon cannot be reclaimed.
       return mon->GetOwnerThreadId();
+    }
+    default: {
+      LOG(FATAL) << "Unreachable";
+      UNREACHABLE();
+    }
+  }
+}
+
+bool Monitor::IsOwnedByMe(const Thread* self, ObjPtr<mirror::Object> obj) {
+  DCHECK_EQ(self, Thread::Current());
+  DCHECK(obj != nullptr);
+  Locks::mutator_lock_->AssertSharedHeld(Thread::Current());
+  LockWord lock_word = obj->GetLockWord(true);
+  switch (lock_word.GetState()) {
+    case LockWord::kHashCode:
+    case LockWord::kUnlocked:
+      return false;
+    case LockWord::kThinLocked:
+      return lock_word.ThinLockOwner() == self->GetThreadId();
+    case LockWord::kFatLocked: {
+      Monitor* mon = lock_word.FatLockMonitor();
+      return mon->IsOwnedByMe(self);
     }
     default: {
       LOG(FATAL) << "Unreachable";
@@ -1623,6 +1650,10 @@ uint32_t Monitor::GetOwnerThreadId() {
   } else {
     return ThreadList::kInvalidThreadId;
   }
+}
+
+bool Monitor::IsOwnedByMe(const Thread* self) const {
+  return GetOwner() == self;
 }
 
 MonitorList::MonitorList()
