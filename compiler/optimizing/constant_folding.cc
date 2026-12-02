@@ -208,47 +208,74 @@ void HConstantFoldingVisitor::VisitUnaryOperation(HUnaryOperation* inst) {
   }
 }
 
+namespace {
+
+bool OnlyOneNonEnvironmentUseAllowingDuplicates(HSelect* select) {
+  if (select->HasEnvironmentUses()) {
+    return false;
+  }
+  const HUseList<HInstruction*>& use_list = select->GetUses();
+  DCHECK(!use_list.empty());
+  HInstruction* user = use_list.front().GetUser();
+  for (auto& use : use_list) {
+    if (use.GetUser() != user) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}
+
 bool HConstantFoldingVisitor::TryRemoveBinaryOperationViaSelect(HBinaryOperation* inst) {
   HInstruction* left = inst->GetLeft();
   HInstruction* right = inst->GetRight();
-  if (left->IsSelect() == right->IsSelect()) {
-    // If both of them are constants, HandleBinaryOperation already tried the static evaluation. If
-    // both of them are selects, then we can't simplify.
-    // TODO(solanes): Technically, if both of them are selects we could simplify iff both select's
-    // conditions are equal e.g. Add(Select(1, 2, cond), Select(3, 4, cond)) could be replaced with
-    // Select(4, 6, cond). This seems very unlikely to happen so we don't implement it.
+  const bool left_is_select = left->IsSelect();
+  const bool right_is_select = right->IsSelect();
+
+  if (!left_is_select && !right_is_select) {
     return false;
   }
 
-  const bool left_is_select = left->IsSelect();
-  HSelect* select = left_is_select ? left->AsSelect() : right->AsSelect();
-  HInstruction* maybe_constant = left_is_select ? right : left;
-
-  if (select->HasOnlyOneNonEnvironmentUse()) {
-    // Try to replace the select's inputs in Select+BinaryOperation. We can do this if both
-    // inputs to the select are constants, and this is the only use of the select.
-    HConstant* false_constant =
-        inst->TryStaticEvaluation(left_is_select ? select->GetFalseValue() : maybe_constant,
-                                  left_is_select ? maybe_constant : select->GetFalseValue());
-    if (false_constant == nullptr) {
-      return false;
-    }
-    HConstant* true_constant =
-        inst->TryStaticEvaluation(left_is_select ? select->GetTrueValue() : maybe_constant,
-                                  left_is_select ? maybe_constant : select->GetTrueValue());
-    if (true_constant == nullptr) {
-      return false;
-    }
-    DCHECK_EQ(select->InputAt(0), select->GetFalseValue());
-    DCHECK_EQ(select->InputAt(1), select->GetTrueValue());
-    select->ReplaceInput(false_constant, 0);
-    select->ReplaceInput(true_constant, 1);
-    select->UpdateType();
-    inst->ReplaceWith(select);
-    inst->GetBlock()->RemoveInstruction(inst);
-    return true;
+  if (left_is_select &&
+      right_is_select &&
+      left->AsSelect()->GetCondition() != right->AsSelect()->GetCondition()) {
+    return false;
   }
-  return false;
+
+  HSelect* select_to_update = nullptr;
+  if (left_is_select && OnlyOneNonEnvironmentUseAllowingDuplicates(left->AsSelect())) {
+    select_to_update = left->AsSelect();
+  } else if (right_is_select && OnlyOneNonEnvironmentUseAllowingDuplicates(right->AsSelect())) {
+    select_to_update = right->AsSelect();
+  }
+
+  if (select_to_update == nullptr) {
+    return false;
+  }
+
+  HInstruction* left_false_value = left_is_select ? left->AsSelect()->GetFalseValue() : left;
+  HInstruction* right_false_value = right_is_select ? right->AsSelect()->GetFalseValue() : right;
+  HConstant* false_constant = inst->TryStaticEvaluation(left_false_value, right_false_value);
+  if (false_constant == nullptr) {
+    return false;
+  }
+
+  HInstruction* left_true_value = left_is_select ? left->AsSelect()->GetTrueValue() : left;
+  HInstruction* right_true_value = right_is_select ? right->AsSelect()->GetTrueValue() : right;
+  HConstant* true_constant = inst->TryStaticEvaluation(left_true_value, right_true_value);
+  if (true_constant == nullptr) {
+    return false;
+  }
+
+  DCHECK_EQ(select_to_update->InputAt(0), select_to_update->GetFalseValue());
+  DCHECK_EQ(select_to_update->InputAt(1), select_to_update->GetTrueValue());
+  select_to_update->ReplaceInput(false_constant, 0);
+  select_to_update->ReplaceInput(true_constant, 1);
+  select_to_update->UpdateType();
+  inst->ReplaceWith(select_to_update);
+  inst->GetBlock()->RemoveInstruction(inst);
+  return true;
 }
 
 template <typename InstructionType>

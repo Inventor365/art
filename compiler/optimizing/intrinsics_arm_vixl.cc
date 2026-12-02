@@ -983,20 +983,27 @@ void IntrinsicCodeGeneratorARMVIXL::VisitStringEquals(HInvoke* invoke) {
       __ B(ne, &return_false, /* is_far_target= */ false);
     }
   } else {
-    // Return true if both strings are empty. Even with string compression `count == 0` means empty.
-    static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
-                  "Expecting 0=compressed, 1=uncompressed");
-    __ CompareAndBranchIfZero(temp, &return_true, /* is_far_target= */ false);
+    if (const_string != nullptr) {
+      if (mirror::kUseStringCompression) {
+        if (is_compressed) {
+          __ Lsr(temp, temp, 1u);
+        } else {
+          __ Add(temp, temp, -1);
+        }
+      }
+    } else {
+      static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
+                    "Expecting 0=compressed, 1=uncompressed");
+      __ CompareAndBranchIfZero(temp, &return_true, /* is_far_target= */ false);
 
-    if (mirror::kUseStringCompression) {
-      // For string compression, calculate the number of bytes to compare (not chars).
-      // This could in theory exceed INT32_MAX, so treat temp as unsigned.
-      __ Lsrs(temp, temp, 1u);                        // Extract length and check compression flag.
-      ExactAssemblyScope aas(assembler->GetVIXLAssembler(),
-                             2 * kMaxInstructionSizeInBytes,
-                             CodeBufferCheckScope::kMaximumSize);
-      __ it(cs);                                      // If uncompressed,
-      __ add(cs, temp, temp, temp);                   //   double the byte count.
+      if (mirror::kUseStringCompression) {
+        __ Lsrs(temp, temp, 1u);
+        ExactAssemblyScope aas(assembler->GetVIXLAssembler(),
+                               2 * kMaxInstructionSizeInBytes,
+                               CodeBufferCheckScope::kMaximumSize);
+        __ it(cs);
+        __ add(cs, temp, temp, temp);
+      }
     }
 
     vixl32::Register temp1 = RegisterFrom(locations->GetTemp(1));

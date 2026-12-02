@@ -8630,5 +8630,9 @@ void InstructionCodeGeneratorX86_64::VisitBitwiseNegatedRight(HBitwiseNegatedRig
 
 #undef __
 
+bool CodeGeneratorX86_64::IsIntrinsicCallFree(HInvoke* invoke) const {
+  return art::IsIntrinsicCallFree<IntrinsicLocationsBuilderX86_64>(invoke, this);
+}
+
 }  // namespace x86_64
 }  // namespace art

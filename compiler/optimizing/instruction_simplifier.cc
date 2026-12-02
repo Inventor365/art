@@ -52,6 +52,9 @@ class InstructionSimplifierVisitor final : public CRTPGraphVisitor<InstructionSi
 
   bool Run();
 
+  bool CanUseKnownImageVarHandle(HInvoke* invoke);
+  static bool CanEnsureNotNullAt(HInstruction* input, HInstruction* at);
+
  private:
   void RecordSimplification() {
     simplification_occurred_ = true;
@@ -169,9 +172,6 @@ class InstructionSimplifierVisitor final : public CRTPGraphVisitor<InstructionSi
   void SimplifyAllocationIntrinsic(HInvoke* invoke);
   void SimplifyVarHandleIntrinsic(HInvoke* invoke);
   void SimplifyArrayBaseOffset(HInvoke* invoke);
-
-  bool CanUseKnownImageVarHandle(HInvoke* invoke);
-  static bool CanEnsureNotNullAt(HInstruction* input, HInstruction* at);
 
   // Returns an instruction with the opposite Boolean value from 'cond'.
   // The instruction is inserted into the graph, either in the entry block
@@ -1055,6 +1055,74 @@ static HInstruction* AllowInMinMax(IfCondition cmp,
   return nullptr;
 }
 
+template <bool kLong>
+static HInstruction* TrySimplifySelectWithConstants(HSelect* select) {
+  HInstruction* condition = select->GetCondition();
+  HInstruction* true_value = select->GetTrueValue();
+  HInstruction* false_value = select->GetFalseValue();
+
+  using signed_type = std::conditional_t<kLong, int64_t, int32_t>;
+  const signed_type sval_true =
+      kLong ? true_value->AsLongConstant()->GetValue() : true_value->AsIntConstant()->GetValue();
+  const signed_type sval_false =
+      kLong ? false_value->AsLongConstant()->GetValue() : false_value->AsIntConstant()->GetValue();
+
+  using unsigned_type = std::make_unsigned_t<signed_type>;
+  unsigned_type diff =
+      static_cast<unsigned_type>(sval_true) - static_cast<unsigned_type>(sval_false);
+  if (!IsPowerOfTwo(diff) && !IsPowerOfTwo(-diff)) {
+    return nullptr;
+  }
+  const bool is_positive_diff = IsPowerOfTwo(diff);
+  const unsigned_type abs_diff = is_positive_diff ? diff : -diff;
+  DCHECK(IsPowerOfTwo(abs_diff));
+  uint32_t shift = WhichPowerOf2(abs_diff);
+
+  constexpr DataType::Type kDataType = kLong ? DataType::Type::kInt64 : DataType::Type::kInt32;
+  HBasicBlock* block = select->GetBlock();
+  HGraph* graph = block->GetGraph();
+  ArenaAllocator* allocator = graph->GetAllocator();
+
+  bool late_shift =
+      sval_false != 0 && (static_cast<unsigned_type>(sval_false) & (abs_diff - 1u)) == 0u;
+  HInstruction* adjustment = false_value;
+  if (late_shift) {
+    if constexpr (kLong) {
+      adjustment = graph->GetLongConstant(sval_false >> shift);
+    } else {
+      adjustment = graph->GetIntConstant(sval_false >> shift);
+    }
+  }
+
+  HInstruction* replace_with = condition;
+  if constexpr (kLong) {
+    replace_with = new (allocator) HTypeConversion(kDataType, replace_with, select->GetDexPc());
+    block->InsertInstructionBefore(replace_with, select);
+  }
+
+  auto maybe_add_shift = [&](bool cond) {
+    if (cond && shift != 0) {
+      HIntConstant* shift_const = graph->GetIntConstant(shift);
+      replace_with = new (allocator) HShl(kDataType, replace_with, shift_const);
+      block->InsertInstructionBefore(replace_with, select);
+    }
+  };
+
+  maybe_add_shift(!late_shift);
+
+  if (!is_positive_diff) {
+    replace_with = new (allocator) HSub(kDataType, adjustment, replace_with);
+    block->InsertInstructionBefore(replace_with, select);
+  } else if (sval_false != 0) {
+    replace_with = new (allocator) HAdd(kDataType, replace_with, adjustment);
+    block->InsertInstructionBefore(replace_with, select);
+  }
+
+  maybe_add_shift(late_shift);
+
+  return replace_with;
+}
+
 void InstructionSimplifierVisitor::VisitSelect(HSelect* select) {
   HInstruction* replace_with = nullptr;
   HInstruction* condition = select->GetCondition();
@@ -1090,6 +1158,23 @@ void InstructionSimplifierVisitor::VisitSelect(HSelect* select) {
     } else if (true_value->AsIntConstant()->IsFalse() && false_value->AsIntConstant()->IsTrue()) {
       // Replace (cond ? false : true) with (!cond).
       replace_with = InsertOppositeCondition(condition, select);
+    } else {
+      replace_with = TrySimplifySelectWithConstants</*kLong=*/ false>(select);
+    }
+  } else if (true_value->IsLongConstant() && false_value->IsLongConstant()) {
+    if (true_value->AsLongConstant()->GetValue() == 1 &&
+        false_value->AsLongConstant()->GetValue() == 0) {
+      replace_with = new (GetGraph()->GetAllocator())
+          HTypeConversion(DataType::Type::kInt64, condition, select->GetDexPc());
+      select->GetBlock()->InsertInstructionBefore(replace_with, select);
+    } else if (true_value->AsLongConstant()->GetValue() == 0 &&
+               false_value->AsLongConstant()->GetValue() == 1) {
+      HInstruction* opposite = InsertOppositeCondition(condition, select);
+      replace_with = new (GetGraph()->GetAllocator())
+          HTypeConversion(DataType::Type::kInt64, opposite, select->GetDexPc());
+      select->GetBlock()->InsertInstructionBefore(replace_with, select);
+    } else {
+      replace_with = TrySimplifySelectWithConstants</*kLong=*/ true>(select);
     }
   } else if (condition->IsCondition()) {
     IfCondition cmp = condition->AsCondition()->GetCondition();
@@ -2914,6 +2999,50 @@ static bool NoEscapeForStringBufferReference(HInstruction* reference, HInstructi
   return false;
 }
 
+static bool MatchStringBuilderConstructor(HInvokeStaticOrDirect* invoke,
+                                          HInstruction* sb,
+                                          uint32_t* format,
+                                          uint32_t* num_args,
+                                          HInstruction** args) {
+  ScopedObjectAccess soa(Thread::Current());
+  if (invoke->GetResolvedMethod()->GetDeclaringClass() !=
+      sb->GetReferenceTypeInfo().GetTypeHandle().Get()) {
+    return false;
+  }
+
+  if (invoke->GetNumberOfArguments() == 1u) {
+    return true;
+  } else if (invoke->GetNumberOfArguments() == 2u) {
+    HInstruction* arg = invoke->InputAt(1);
+    if (arg->GetType() == DataType::Type::kInt32) {
+      return arg->IsIntConstant() && arg->AsIntConstant()->GetValue() >= 0;
+    }
+    if (arg->GetType() != DataType::Type::kReference ||
+        !InstructionSimplifierVisitor::CanEnsureNotNullAt(arg, invoke)) {
+      return false;
+    }
+
+    bool is_string = arg->IsLoadString();
+    if (!is_string) {
+      ReferenceTypeInfo rti = arg->GetReferenceTypeInfo();
+      is_string = rti.IsValid() && rti.IsStringClass();
+    }
+
+    if (is_string) {
+      if (*num_args == StringBuilderAppend::kMaxArgs) {
+        return false;
+      }
+
+      *format = (*format << StringBuilderAppend::kBitsPerArg) |
+                static_cast<uint32_t>(StringBuilderAppend::Argument::kString);
+      args[*num_args] = arg;
+      ++(*num_args);
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool TryReplaceStringBuilderAppend(CodeGenerator* codegen, HInvoke* invoke) {
   DCHECK_EQ(invoke->GetIntrinsic(), Intrinsics::kStringBuilderToString);
   if (invoke->CanThrowIntoCatchBlock()) {
@@ -2971,13 +3100,15 @@ static bool TryReplaceStringBuilderAppend(CodeGenerator* codegen, HInvoke* invok
     // Pattern match seeing arguments, then constructor, then constructor fence.
     if (user->IsInvokeStaticOrDirect() &&
         user->AsInvokeStaticOrDirect()->GetResolvedMethod() != nullptr &&
-        user->AsInvokeStaticOrDirect()->GetResolvedMethod()->IsConstructor() &&
-        user->AsInvokeStaticOrDirect()->GetNumberOfArguments() == 1u) {
-      // After arguments, we should see the constructor.
-      // We accept only the constructor with no extra arguments.
+        user->AsInvokeStaticOrDirect()->GetResolvedMethod()->IsConstructor()) {
       DCHECK(!seen_constructor);
       DCHECK(!seen_constructor_fence);
-      seen_constructor = true;
+      if (MatchStringBuilderConstructor(
+              user->AsInvokeStaticOrDirect(), sb, &format, &num_args, args)) {
+        seen_constructor = true;
+      } else {
+        return false;
+      }
     } else if (user->IsInvoke()) {
       // The arguments.
       HInvoke* as_invoke = user->AsInvoke();

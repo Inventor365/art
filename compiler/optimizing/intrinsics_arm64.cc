@@ -2595,17 +2595,24 @@ void IntrinsicCodeGeneratorARM64::VisitStringEquals(HInvoke* invoke) {
       __ B(&return_false, ne);
     }
   } else {
-    // Return true if both strings are empty. Even with string compression `count == 0` means empty.
-    static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
-                  "Expecting 0=compressed, 1=uncompressed");
-    __ Cbz(temp, &return_true);
+    if (const_string != nullptr) {
+      if (mirror::kUseStringCompression) {
+        if (is_compressed) {
+          __ Lsr(temp, temp, 1u);
+        } else {
+          __ Bic(temp, temp, 1u);
+        }
+      }
+    } else {
+      static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
+                    "Expecting 0=compressed, 1=uncompressed");
+      __ Cbz(temp, &return_true);
 
-    if (mirror::kUseStringCompression) {
-      // For string compression, calculate the number of bytes to compare (not chars).
-      // This could in theory exceed INT32_MAX, so treat temp as unsigned.
-      __ And(temp1, temp, Operand(1));    // Extract compression flag.
-      __ Lsr(temp, temp, 1u);             // Extract length.
-      __ Lsl(temp, temp, temp1);          // Calculate number of bytes to compare.
+      if (mirror::kUseStringCompression) {
+        __ And(temp1, temp, Operand(1));
+        __ Lsr(temp, temp, 1u);
+        __ Lsl(temp, temp, temp1);
+      }
     }
 
     // Store offset of string value in preparation for comparison loop
@@ -2732,11 +2739,10 @@ void IntrinsicCodeGeneratorARM64::VisitStringNewStringFromBytes(HInvoke* invoke)
   LocationSummary* locations = invoke->GetLocations();
 
   Register byte_array = WRegisterFrom(locations->InAt(0));
-  __ Cmp(byte_array, 0);
   SlowPathCodeARM64* slow_path =
       new (codegen_->GetScopedAllocator()) IntrinsicSlowPathARM64(invoke);
   codegen_->AddSlowPath(slow_path);
-  __ B(eq, slow_path->GetEntryLabel());
+  __ Cbz(byte_array, slow_path->GetEntryLabel());
 
   codegen_->InvokeRuntime(kQuickAllocStringFromBytes, invoke, slow_path);
   CheckEntrypointTypes<kQuickAllocStringFromBytes, void*, void*, int32_t, int32_t, int32_t>();
@@ -2777,11 +2783,10 @@ void IntrinsicCodeGeneratorARM64::VisitStringNewStringFromString(HInvoke* invoke
   LocationSummary* locations = invoke->GetLocations();
 
   Register string_to_copy = WRegisterFrom(locations->InAt(0));
-  __ Cmp(string_to_copy, 0);
   SlowPathCodeARM64* slow_path =
       new (codegen_->GetScopedAllocator()) IntrinsicSlowPathARM64(invoke);
   codegen_->AddSlowPath(slow_path);
-  __ B(eq, slow_path->GetEntryLabel());
+  __ Cbz(string_to_copy, slow_path->GetEntryLabel());
 
   codegen_->InvokeRuntime(kQuickAllocStringFromString, invoke, slow_path);
   CheckEntrypointTypes<kQuickAllocStringFromString, void*, void*>();

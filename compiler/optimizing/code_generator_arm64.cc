@@ -3187,6 +3187,7 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
     // value is null (without an extra CompareAndBranchIfZero since we already checked if the
     // value is null for the type check).
     bool skip_marking_gc_card = false;
+    bool needs_do_store_jump = false;
     SlowPathCodeARM64* slow_path = nullptr;
     vixl::aarch64::Label skip_writing_card;
     if (!Register(value).IsZero()) {
@@ -3197,7 +3198,8 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
       if (can_value_be_null) {
         if (skip_marking_gc_card) {
           __ Cbz(Register(value), &skip_writing_card);
-        } else {
+        } else if (needs_type_check) {
+          needs_do_store_jump = true;
           __ Cbz(Register(value), &do_store);
         }
       }
@@ -3257,7 +3259,7 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
         }
       }
 
-      if (can_value_be_null && !skip_marking_gc_card) {
+      if (needs_do_store_jump) {
         DCHECK(do_store.IsLinked());
         __ Bind(&do_store);
       }
@@ -3355,6 +3357,13 @@ void InstructionCodeGeneratorARM64::VisitBoundsCheck(HBoundsCheck* instruction) 
         // However, some optimization after BCE may have generated this, and we should not
         // generate a bounds check if it is a valid range.
       }
+      return;
+    }
+    if (index == 0) {
+      BoundsCheckSlowPathARM64* slow_path =
+          new (codegen_->GetScopedAllocator()) BoundsCheckSlowPathARM64(instruction);
+      codegen_->AddSlowPath(slow_path);
+      __ Cbz(InputRegisterAt(instruction, 1), slow_path->GetEntryLabel());
       return;
     }
     // Only the index is constant: change the order of the operands and commute the condition
@@ -7724,6 +7733,15 @@ void CodeGeneratorARM64::CompileBakerReadBarrierThunk(Arm64Assembler& assembler,
 }
 
 #undef __
+
+bool CodeGeneratorARM64::IsIntrinsicCallFree(HInvoke* invoke) const {
+  DCHECK(invoke->IsIntrinsic());
+  IntrinsicLocationsBuilderARM64 builder(GetGraph()->GetAllocator(),
+                                         const_cast<CodeGeneratorARM64*>(this));
+  bool success = builder.TryDispatch(invoke) && !invoke->GetLocations()->CanCall();
+  invoke->SetLocations(nullptr);
+  return success;
+}
 
 }  // namespace arm64
 }  // namespace art
