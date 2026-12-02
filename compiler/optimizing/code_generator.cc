@@ -1749,8 +1749,9 @@ LocationSummary* CodeGenerator::CreateSystemArrayCopyLocationSummary(
     }
   }
 
-  if (optimizations.GetDestinationIsPrimitiveArray() || optimizations.GetSourceIsPrimitiveArray()) {
-    // We currently don't intrinsify primitive copying.
+  if (invoke->GetIntrinsic() == Intrinsics::kSystemArrayCopy &&
+      (optimizations.GetDestinationIsPrimitiveArray() ||
+       optimizations.GetSourceIsPrimitiveArray())) {
     return nullptr;
   }
 
