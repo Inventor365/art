@@ -16,12 +16,16 @@
 
 #include "reflection-inl.h"
 
+#include <optional>
+
+#include "android-base/endian.h"
 #include "art_field-inl.h"
 #include "art_method-alloc-inl.h"
 #include "base/pointer_size.h"
 #include "class_linker.h"
 #include "common_throws.h"
 #include "dex/dex_file-inl.h"
+#include "gc/heap-inl.h"
 #include "jni/indirect_reference_table-inl.h"
 #include "jni/java_vm_ext.h"
 #include "jni/jni_internal.h"
@@ -832,69 +836,244 @@ void InvokeConstructor(const ScopedObjectAccessAlreadyRunnable& soa,
   InvokeMethodImpl(soa, constructor, np_method, receiver, objects, &shorty, &result);
 }
 
-ObjPtr<mirror::Object> BoxPrimitive(Primitive::Type src_class, const JValue& value) {
-  if (src_class == Primitive::kPrimNot) {
-    return value.GetL();
-  }
-  if (src_class == Primitive::kPrimVoid) {
-    // There's no such thing as a void field, and void methods invoked via reflection return null.
-    return nullptr;
-  }
+NO_INLINE
+static ObjPtr<mirror::Object> GetBoxedPrimitiveBooleanWithReadBarrier(MemberOffset offset)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  return WellKnownClasses::java_lang_Boolean->GetFieldObject<mirror::Object>(offset);
+}
 
-  ArtMethod* m = nullptr;
-  const char* shorty;
+NO_INLINE
+static ObjPtr<mirror::Object> UnexpectedPrimitiveType(Primitive::Type src_class) {
+  LOG(FATAL) << "Wrong primitive type in BoxPrimitive(): " << static_cast<int>(src_class);
+  return nullptr;
+}
+
+NO_INLINE
+static ObjPtr<mirror::Object> ThrowNullPointerExceptionForMissingBoxingCache()
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  ThrowNullPointerException("Missing boxing cache.");
+  return nullptr;
+}
+
+NO_INLINE
+static ObjPtr<mirror::Object> ThrowAIOOBEForClobberedBoxingCache(int32_t index, int32_t length)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  ThrowArrayIndexOutOfBoundsException(index, length);
+  return nullptr;
+}
+
+template <ReadBarrierOption kReadBarrierOption>
+ALWAYS_INLINE
+static ObjPtr<mirror::Object> GetBoxedPrimitiveFromCache(ArtField* cache_field, int32_t cache_index)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  ObjPtr<mirror::Object> boxed;
+  bool throw_npe = false;
+  std::optional<int32_t> throw_aioobe(std::nullopt);
+  {
+    ScopedAssertNoThreadSuspension sants("BoxPrimitive(): getting cache entry.");
+    ObjPtr<mirror::Class> cache_class = cache_field->GetDeclaringClass<kReadBarrierOption>();
+    ObjPtr<mirror::Object> cache =
+        cache_class->GetFieldObject<mirror::Object, kDefaultVerifyFlags, kReadBarrierOption>(
+            cache_field->GetOffset());
+    DCHECK(cache != nullptr);
+    if (UNLIKELY(cache == nullptr)) {
+      throw_npe = true;
+    } else {
+      ObjPtr<mirror::ObjectArray<mirror::Object>> array = cache->AsObjectArray<mirror::Object>();
+      int32_t length = array->GetLength();
+      DCHECK_LT(static_cast<uint32_t>(cache_index), static_cast<uint32_t>(length));
+      if (UNLIKELY(static_cast<uint32_t>(cache_index) >= static_cast<uint32_t>(length))) {
+        throw_aioobe.emplace(length);
+      } else {
+        boxed = array->GetWithoutChecks<kDefaultVerifyFlags, kReadBarrierOption>(cache_index);
+      }
+    }
+  }
+  if (throw_npe) {
+    return ThrowNullPointerExceptionForMissingBoxingCache();
+  }
+  if (throw_aioobe.has_value()) {
+    return ThrowAIOOBEForClobberedBoxingCache(cache_index, *throw_aioobe);
+  }
+  return boxed;
+}
+
+NO_INLINE
+static ObjPtr<mirror::Object> GetBoxedPrimitiveFromCacheWithReadBarrier(ArtField* cache_field,
+                                                                        int32_t cache_index)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  return GetBoxedPrimitiveFromCache<kWithReadBarrier>(cache_field, cache_index);
+}
+
+NO_INLINE
+static ObjPtr<mirror::Object> AllocBoxedPrimitive(ArtMethod* alloc_class_valueOf, JValue value)
+    REQUIRES_SHARED(Locks::mutator_lock_);
+
+ObjPtr<mirror::Object> BoxPrimitive(Primitive::Type src_class, JValue value) {
+  std::optional<int32_t> cache_index(std::nullopt);
+  ArtField* cache_field = nullptr;
   switch (src_class) {
-  case Primitive::kPrimBoolean:
-    m = WellKnownClasses::java_lang_Boolean_valueOf;
-    shorty = "LZ";
-    break;
-  case Primitive::kPrimByte:
-    m = WellKnownClasses::java_lang_Byte_valueOf;
-    shorty = "LB";
-    break;
-  case Primitive::kPrimChar:
-    m = WellKnownClasses::java_lang_Character_valueOf;
-    shorty = "LC";
-    break;
-  case Primitive::kPrimDouble:
-    m = WellKnownClasses::java_lang_Double_valueOf;
-    shorty = "LD";
-    break;
-  case Primitive::kPrimFloat:
-    m = WellKnownClasses::java_lang_Float_valueOf;
-    shorty = "LF";
-    break;
-  case Primitive::kPrimInt:
-    m = WellKnownClasses::java_lang_Integer_valueOf;
-    shorty = "LI";
-    break;
-  case Primitive::kPrimLong:
-    m = WellKnownClasses::java_lang_Long_valueOf;
-    shorty = "LJ";
-    break;
-  case Primitive::kPrimShort:
-    m = WellKnownClasses::java_lang_Short_valueOf;
-    shorty = "LS";
-    break;
-  default:
-    LOG(FATAL) << static_cast<int>(src_class);
-    shorty = nullptr;
+    case Primitive::kPrimNot:
+      return value.GetL();
+    case Primitive::kPrimVoid:
+      return nullptr;
+    case Primitive::kPrimBoolean: {
+      ArtField* field = (value.GetZ() != 0u) ? WellKnownClasses::java_lang_Boolean_TRUE
+                                             : WellKnownClasses::java_lang_Boolean_FALSE;
+      MemberOffset offset = field->GetOffset();
+      if (UNLIKELY(Thread::Current()->GetIsGcMarking())) {
+        return GetBoxedPrimitiveBooleanWithReadBarrier(offset);
+      } else {
+        return WellKnownClasses::java_lang_Boolean.Get<kWithoutReadBarrier>()
+            ->GetFieldObject<mirror::Object, kDefaultVerifyFlags, kWithoutReadBarrier>(offset);
+      }
+    }
+    case Primitive::kPrimByte:
+      DCHECK_GE(value.GetB(), WellKnownClasses::kByteCacheMinValue);
+      DCHECK_LE(value.GetB(), WellKnownClasses::kByteCacheMaxValue);
+      cache_index.emplace(
+          static_cast<int32_t>(value.GetB()) - WellKnownClasses::kByteCacheMinValue);
+      cache_field = WellKnownClasses::java_lang_Byte_ByteCache_cache;
+      break;
+    case Primitive::kPrimShort:
+      if (value.GetS() >= WellKnownClasses::kShortCacheMinValue &&
+          value.GetS() <= WellKnownClasses::kShortCacheMaxValue) {
+        cache_index.emplace(
+            static_cast<int32_t>(value.GetS()) - WellKnownClasses::kShortCacheMinValue);
+        cache_field = WellKnownClasses::java_lang_Short_ShortCache_cache;
+      } else {
+        value.SetJ(static_cast<uint16_t>(value.GetS()));
+        return AllocBoxedPrimitive(WellKnownClasses::java_lang_Short_valueOf, value);
+      }
+      break;
+    case Primitive::kPrimChar:
+      if (value.GetC() >= WellKnownClasses::kCharacterCacheMinValue &&
+          value.GetC() <= WellKnownClasses::kCharacterCacheMaxValue) {
+        cache_index.emplace(
+            static_cast<int32_t>(value.GetC()) - WellKnownClasses::kCharacterCacheMinValue);
+        cache_field = WellKnownClasses::java_lang_Character_CharacterCache_cache;
+      } else {
+        value.SetJ(value.GetC());
+        return AllocBoxedPrimitive(WellKnownClasses::java_lang_Character_valueOf, value);
+      }
+      break;
+    case Primitive::kPrimInt:
+      if (value.GetI() >= WellKnownClasses::kIntegerCacheMinValue &&
+          value.GetI() <= WellKnownClasses::kIntegerCacheMaxValue) {
+        cache_index.emplace(value.GetI() - WellKnownClasses::kIntegerCacheMinValue);
+        cache_field = WellKnownClasses::java_lang_Integer_IntegerCache_cache;
+      } else {
+        value.SetJ(static_cast<uint32_t>(value.GetI()));
+        return AllocBoxedPrimitive(WellKnownClasses::java_lang_Integer_valueOf, value);
+      }
+      break;
+    case Primitive::kPrimLong:
+      if (value.GetJ() >= WellKnownClasses::kLongCacheMinValue &&
+          value.GetJ() <= WellKnownClasses::kLongCacheMaxValue) {
+        cache_index.emplace(
+            dchecked_integral_cast<int32_t>(value.GetJ() - WellKnownClasses::kLongCacheMinValue));
+        cache_field = WellKnownClasses::java_lang_Long_LongCache_cache;
+      } else {
+        return AllocBoxedPrimitive(WellKnownClasses::java_lang_Long_valueOf, value);
+      }
+      break;
+    case Primitive::kPrimFloat:
+      value.SetJ(static_cast<uint32_t>(value.GetI()));
+      return AllocBoxedPrimitive(WellKnownClasses::java_lang_Float_valueOf, value);
+    case Primitive::kPrimDouble:
+      return AllocBoxedPrimitive(WellKnownClasses::java_lang_Double_valueOf, value);
+    default:
+      return UnexpectedPrimitiveType(src_class);
   }
 
-  ScopedObjectAccessUnchecked soa(Thread::Current());
-  DCHECK_EQ(soa.Self()->GetState(), ThreadState::kRunnable);
-
-  ArgArray arg_array(shorty, 2);
-  JValue result;
-  if (src_class == Primitive::kPrimDouble || src_class == Primitive::kPrimLong) {
-    arg_array.AppendWide(value.GetJ());
+  DCHECK(cache_index.has_value());
+  DCHECK(cache_field != nullptr);
+  ObjPtr<mirror::Object> boxed;
+  Thread* self = Thread::Current();
+  if (UNLIKELY(self->GetIsGcMarking())) {
+    if (kIsDebugBuild) {
+      boxed = GetBoxedPrimitiveFromCache<kWithReadBarrier>(cache_field, *cache_index);
+    } else {
+      return GetBoxedPrimitiveFromCacheWithReadBarrier(cache_field, *cache_index);
+    }
   } else {
-    arg_array.Append(value.GetI());
+    boxed = GetBoxedPrimitiveFromCache<kWithoutReadBarrier>(cache_field, *cache_index);
   }
+  if (kIsDebugBuild && boxed != nullptr) {
+    switch (src_class) {
+      case Primitive::kPrimByte:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Byte.Get());
+        CHECK_EQ(boxed->GetFieldByte(WellKnownClasses::java_lang_Byte_value->GetOffset()),
+                 value.GetB());
+        break;
+      case Primitive::kPrimShort:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Short.Get());
+        CHECK_EQ(boxed->GetFieldShort(WellKnownClasses::java_lang_Short_value->GetOffset()),
+                 value.GetS());
+        break;
+      case Primitive::kPrimChar:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Character.Get());
+        CHECK_EQ(boxed->GetFieldChar(WellKnownClasses::java_lang_Character_value->GetOffset()),
+                 value.GetC());
+        break;
+      case Primitive::kPrimInt:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Integer.Get());
+        CHECK_EQ(boxed->GetField32(WellKnownClasses::java_lang_Integer_value->GetOffset()),
+                 value.GetI());
+        break;
+      case Primitive::kPrimLong:
+        CHECK(boxed->GetClass() == WellKnownClasses::java_lang_Long.Get());
+        CHECK_EQ(boxed->GetField64(WellKnownClasses::java_lang_Long_value->GetOffset()),
+                 value.GetJ());
+        break;
+      default:
+        LOG(FATAL) << "UNREACHABLE";
+        UNREACHABLE();
+    }
+  }
+  return boxed;
+}
 
-  DCHECK(m->GetDeclaringClass()->IsInitialized());  // By `ClassLinker::RunRootClinits()`.
-  m->Invoke(soa.Self(), arg_array.GetArray(), arg_array.GetNumBytes(), &result, shorty);
-  return result.GetL();
+static ObjPtr<mirror::Object> AllocBoxedPrimitive(ArtMethod* alloc_class_valueOf, JValue value) {
+  DCHECK(alloc_class_valueOf != nullptr);
+  ObjPtr<mirror::Class> alloc_class = alloc_class_valueOf->GetDeclaringClass();
+  DCHECK(alloc_class->IsInitialized());
+
+  if (kIsDebugBuild) {
+    switch (alloc_class->GetObjectSize()) {
+      case mirror::kObjectHeaderSize + sizeof(uint16_t):
+        CHECK(alloc_class == WellKnownClasses::java_lang_Short.Get() ||
+              alloc_class == WellKnownClasses::java_lang_Character.Get());
+        break;
+      case mirror::kObjectHeaderSize + sizeof(uint32_t):
+        CHECK(alloc_class == WellKnownClasses::java_lang_Integer.Get() ||
+              alloc_class == WellKnownClasses::java_lang_Float.Get());
+        break;
+      case mirror::kObjectHeaderSize + sizeof(uint64_t):
+        CHECK(alloc_class == WellKnownClasses::java_lang_Long.Get() ||
+              alloc_class == WellKnownClasses::java_lang_Double.Get());
+        break;
+      default:
+        LOG(FATAL) << "Unexpected object size: " << alloc_class->GetObjectSize();
+        UNREACHABLE();
+    }
+  }
+  static constexpr MemberOffset kValueOffset(mirror::kObjectHeaderSize);
+
+  gc::Heap* heap = Runtime::Current()->GetHeap();
+  return heap->AllocObjectWithAllocator</*kInstrumented=*/ true, /*kCheckLargeObject=*/ false>(
+      Thread::Current(),
+      alloc_class,
+      alloc_class->GetObjectSize(),
+      heap->GetCurrentAllocator(),
+      [value](ObjPtr<mirror::Object> obj, [[maybe_unused]] size_t usable_size)
+          REQUIRES_SHARED(Locks::mutator_lock_) {
+        static_assert(__BYTE_ORDER == __LITTLE_ENDIAN);
+        static_assert(IsAligned<kObjectAlignment>(kValueOffset.SizeValue()));
+        static_assert(kObjectAlignment >= sizeof(int64_t));
+        obj->SetField64</*kTransactionActive=*/ false, /*kCheckTransaction=*/ false>(
+            kValueOffset, value.GetJ());
+      });
 }
 
 static std::string UnboxingFailureKind(ArtField* f)

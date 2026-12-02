@@ -1390,7 +1390,7 @@ class EXPORT Thread {
   }
 
   bool GetIsGcMarking() const {
-    DCHECK(gUseReadBarrier);
+    DCHECK_IMPLIES(tls32_.is_gc_marking, gUseReadBarrier);
     return tls32_.is_gc_marking;
   }
 
