@@ -4949,6 +4949,8 @@ static uint32_t GetPseudoRandomFromUid() {
 }
 
 void Heap::PostForkChildAction(Thread* self) {
+  gcs_completed_.fetch_add(1, std::memory_order_release);
+
   uint32_t starting_gc_num = GetCurrentGcNum();
   uint64_t last_adj_time = NanoTime();
   next_gc_type_ = NonStickyGcType();  // Always start with a full gc.

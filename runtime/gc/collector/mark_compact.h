@@ -19,6 +19,7 @@
 
 #include <signal.h>
 
+#include <forward_list>
 #include <map>
 #include <memory>
 #include <unordered_set>
@@ -859,7 +860,10 @@ class MarkCompact final : public GarbageCollector {
     uint8_t* begin_;
     uint8_t* end_;
   };
-  std::vector<LinearAllocSpaceData> linear_alloc_spaces_data_;
+  std::forward_list<LinearAllocSpaceData> linear_alloc_spaces_data_;
+  std::forward_list<LinearAllocSpaceData>::iterator linear_alloc_spaces_begin_ =
+      linear_alloc_spaces_data_.begin();
+  LinearAllocSpaceData* FindLinearAllocSpace(const uint8_t* addr) const;
 
   class LessByObjReference {
    public:
