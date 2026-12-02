@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "arch/arm64/asm_support_arm64.h"
+#include "arch/arm64/instruction_set_features_arm64.h"
 #include "base/bit_utils.h"
 #include "entrypoints/entrypoint_utils.h"
 #include "entrypoints/jni/jni_entrypoints.h"
@@ -28,6 +29,7 @@
 #include "entrypoints/quick/runtime_entrypoints_list.h"
 #include "entrypoints/runtime_asm_entrypoints.h"
 #include "interpreter/interpreter.h"
+#include "runtime.h"
 #include "trace_common.h"
 #include "trace_profile.h"
 
@@ -80,12 +82,33 @@ extern "C" void art_quick_record_exit_trace_event();
 extern "C" void art_quick_record_long_running_entry_trace_event();
 extern "C" void art_quick_record_long_running_exit_trace_event();
 
+extern "C" void art_quick_lock_object_lse(mirror::Object*);
+extern "C" void art_quick_unlock_object_lse(mirror::Object*);
+extern "C" void art_jni_lock_object_lse(mirror::Object*);
+extern "C" void art_jni_unlock_object_lse(mirror::Object*);
+
 extern "C" void art_quick_nop_record_entry_trace_event() {
   return;
 }
 
 extern "C" void art_quick_nop_record_exit_trace_event() {
   return;
+}
+
+namespace {
+
+bool ShouldUseLSEQuickLock() {
+  const Runtime* runtime = Runtime::Current();
+  if (runtime == nullptr) {
+    return false;
+  }
+  const InstructionSetFeatures* features = runtime->GetRuntimeInstructionSetFeatures();
+  if (features == nullptr) {
+    return false;
+  }
+  return features->AsArm64InstructionSetFeatures()->HasLSE();
+}
+
 }
 
 void UpdateReadBarrierEntrypoints(QuickEntryPoints* qpoints, bool is_active) {
@@ -221,6 +244,13 @@ void InitEntryPoints(JniEntryPoints* jpoints,
     // These are used for always-on-tracing, currently only supported on arm64 devices.
     qpoints->SetRecordEntryTraceEvent(art_quick_nop_record_entry_trace_event);
     qpoints->SetRecordExitTraceEvent(art_quick_nop_record_exit_trace_event);
+  }
+
+  if (ShouldUseLSEQuickLock() && !UNLIKELY(VLOG_IS_ON(systrace_lock_logging))) {
+    qpoints->SetLockObject(art_quick_lock_object_lse);
+    qpoints->SetUnlockObject(art_quick_unlock_object_lse);
+    qpoints->SetJniLockObject(art_jni_lock_object_lse);
+    qpoints->SetJniUnlockObject(art_jni_unlock_object_lse);
   }
 }
 

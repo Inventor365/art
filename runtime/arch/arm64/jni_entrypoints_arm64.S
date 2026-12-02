@@ -328,8 +328,12 @@ JNI_SAVE_RETURN_VALUE_TRAMPOLINE art_jni_monitored_method_end, artJniMonitoredMe
      *     All argument registers need to be preserved.
      */
 ENTRY art_jni_lock_object
-    LOCK_OBJECT_FAST_PATH x15, art_jni_lock_object_no_inline, /*can_be_null*/ 0
+    LOCK_OBJECT_FAST_PATH x15, art_jni_lock_object_no_inline, /*can_be_null*/ 0, /*use_lse*/ 0
 END art_jni_lock_object
+
+ENTRY art_jni_lock_object_lse
+    LOCK_OBJECT_FAST_PATH x15, art_jni_lock_object_no_inline, /*can_be_null*/ 0, /*use_lse*/ 1
+END art_jni_lock_object_lse
 
     /*
      * Entry from JNI stub that calls `artLockObjectFromCode()`
@@ -380,8 +384,12 @@ END art_jni_lock_object_no_inline
      *     Return registers r0 and d0 need to be preserved.
      */
 ENTRY art_jni_unlock_object
-    UNLOCK_OBJECT_FAST_PATH x15, art_jni_unlock_object_no_inline, /*can_be_null*/ 0
+    UNLOCK_OBJECT_FAST_PATH x15, art_jni_unlock_object_no_inline, /*can_be_null*/ 0, /*use_lse*/ 0
 END art_jni_unlock_object
+
+ENTRY art_jni_unlock_object_lse
+    UNLOCK_OBJECT_FAST_PATH x15, art_jni_unlock_object_no_inline, /*can_be_null*/ 0, /*use_lse*/ 1
+END art_jni_unlock_object_lse
 
     /*
      * Entry from JNI stub that calls `artJniUnlockObject()`. Note that failure to
