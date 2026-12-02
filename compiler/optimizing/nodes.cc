@@ -1044,8 +1044,8 @@ void HInstruction::MoveBefore(HInstruction* cursor, bool do_checks) {
     DCHECK(!IsPhi());
     DCHECK(!IsControlFlow());
     DCHECK(CanBeMoved() ||
-           // HShouldDeoptimizeFlag can only be moved by CHAGuardOptimization.
-           IsShouldDeoptimizeFlag());
+           IsShouldDeoptimizeFlag() ||
+           IsCurrentMethod());
     DCHECK(!cursor->IsPhi());
   }
 

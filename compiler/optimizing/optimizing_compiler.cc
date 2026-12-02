@@ -685,6 +685,7 @@ void OptimizingCompiler::RunOptimizations(HGraph* graph,
       // Other high-level optimizations.
       OptDef(OptimizationPass::kLoadStoreElimination),
       OptDef(OptimizationPass::kCHAGuardOptimization),
+      OptDef(OptimizationPass::kEnvironmentInputElimination),
       OptDef(OptimizationPass::kCodeSinking),
       // Simplification.
       OptDef(OptimizationPass::kConstantFolding,

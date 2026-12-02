@@ -380,9 +380,11 @@ bool HInstructionBuilder::Build() {
 
     if (graph_->IsEntryBlock(current_block_)) {
       InitializeParameters();
-      AppendInstruction(new (allocator_) HSuspendCheck(0u));
-      if (graph_->IsDebuggable() && code_generator_->GetCompilerOptions().IsJitCompiler()) {
-        AppendInstruction(new (allocator_) HMethodEntryHook(0u));
+      if (dex_compilation_unit_ == outer_compilation_unit_) {
+        AppendInstruction(new (allocator_) HSuspendCheck(0u));
+        if (graph_->IsDebuggable() && code_generator_->GetCompilerOptions().IsJitCompiler()) {
+          AppendInstruction(new (allocator_) HMethodEntryHook(0u));
+        }
       }
       AppendInstruction(new (allocator_) HGoto(0u));
       continue;
@@ -632,8 +634,7 @@ void HInstructionBuilder::UpdateLocal(uint32_t reg_number, HInstruction* stored_
 void HInstructionBuilder::InitializeParameters() {
   DCHECK(graph_->IsEntryBlock(current_block_));
 
-  // outer_compilation_unit_ is null only when unit testing.
-  if (outer_compilation_unit_ == nullptr) {
+  if (dex_compilation_unit_->GetDexMethodIndex() == dex::kDexNoIndex) {
     return;
   }
 

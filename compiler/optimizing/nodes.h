@@ -8039,6 +8039,23 @@ void ResetEnvironmentInputRecords(HInstruction* instruction);
 // a single instruction, arithmetic wrap-around cannot occur.
 bool IsGEZero(HInstruction* instruction);
 
+
+inline bool GraphNeedsPreciseEnvironment(HGraph* graph) {
+  return graph->IsDebuggable() || graph->HasMonitorOperations();
+}
+
+inline bool InstructionNeedsPreciseEnvironment(HInstruction* instruction, bool osr) {
+  HBasicBlock* bb = instruction->GetBlock();
+  if (instruction->IsDeoptimize() || instruction->CanThrowIntoCatchBlock() || osr) {
+    return true;
+  }
+  if (bb->IsCatchBlock() && bb->GetFirstInstruction() == instruction) {
+    DCHECK(instruction->IsNop());
+    return true;
+  }
+  return false;
+}
+
 }  // namespace art
 
 #endif  // ART_COMPILER_OPTIMIZING_NODES_H_
