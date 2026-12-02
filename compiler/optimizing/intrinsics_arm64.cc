@@ -1416,16 +1416,18 @@ static void GenerateCompareAndSet(CodeGeneratorARM64* codegen,
                                   DataType::Type type,
                                   std::memory_order order,
                                   bool strong,
+                                  bool use_lse,
                                   vixl::aarch64::Label* cmp_failure,
                                   Register ptr,
                                   Register new_value,
                                   Register old_value,
                                   Register store_result,
                                   Register expected,
-                                  Register expected2 = Register()) {
+                                  Register expected2) {
   // The `expected2` is valid only for reference slow path and represents the unmarked old value
   // from the main path attempt to emit CAS when the marked old value matched `expected`.
   DCHECK_IMPLIES(expected2.IsValid(), type == DataType::Type::kReference);
+  DCHECK_IMPLIES(expected2.IsValid(), !use_lse);
 
   DCHECK(ptr.IsX());
   DCHECK_EQ(new_value.IsX(), type == DataType::Type::kInt64);
@@ -1443,25 +1445,68 @@ static void GenerateCompareAndSet(CodeGeneratorARM64* codegen,
       (order == std::memory_order_release) || (order == std::memory_order_seq_cst);
   DCHECK(use_load_acquire || use_store_release || order == std::memory_order_relaxed);
 
-  // repeat: {
-  //   old_value = [ptr];  // Load exclusive.
-  //   if (old_value != expected && old_value != expected2) goto cmp_failure;
-  //   store_result = failed([ptr] <- new_value);  // Store exclusive.
-  // }
-  // if (strong) {
-  //   if (store_result) goto repeat;  // Repeat until compare fails or store exclusive succeeds.
-  // } else {
-  //   store_result = store_result ^ 1;  // Report success as 1, failure as 0.
-  // }
   //
-  // Flag Z indicates whether `old_value == expected || old_value == expected2`.
-  // (If `expected2` is not valid, the `old_value == expected2` part is not emitted.)
 
   vixl::aarch64::Label loop_head;
-  if (strong) {
-    __ Bind(&loop_head);
+  if (use_lse) {
+    __ Mov(old_value, expected);
+    switch (type) {
+      case DataType::Type::kBool:
+      case DataType::Type::kUint8:
+      case DataType::Type::kInt8:
+        if (use_load_acquire && use_store_release) {
+          __ Casalb(old_value, new_value, MemOperand(ptr));
+        } else if (use_store_release) {
+          __ Caslb(old_value, new_value, MemOperand(ptr));
+        } else if (use_load_acquire) {
+          __ Casab(old_value, new_value, MemOperand(ptr));
+        } else {
+          __ Casb(old_value, new_value, MemOperand(ptr));
+        }
+        break;
+      case DataType::Type::kUint16:
+      case DataType::Type::kInt16:
+        if (use_load_acquire && use_store_release) {
+          __ Casalh(old_value, new_value, MemOperand(ptr));
+        } else if (use_store_release) {
+          __ Caslh(old_value, new_value, MemOperand(ptr));
+        } else if (use_load_acquire) {
+          __ Casah(old_value, new_value, MemOperand(ptr));
+        } else {
+          __ Cash(old_value, new_value, MemOperand(ptr));
+        }
+        break;
+      case DataType::Type::kReference:
+        assembler->MaybePoisonHeapReference(old_value);
+        assembler->MaybePoisonHeapReference(new_value);
+        FALLTHROUGH_INTENDED;
+      case DataType::Type::kInt32:
+      case DataType::Type::kInt64:
+        if (use_load_acquire && use_store_release) {
+          __ Casal(old_value, new_value, MemOperand(ptr));
+        } else if (use_store_release) {
+          __ Casl(old_value, new_value, MemOperand(ptr));
+        } else if (use_load_acquire) {
+          __ Casa(old_value, new_value, MemOperand(ptr));
+        } else {
+          __ Cas(old_value, new_value, MemOperand(ptr));
+        }
+        if (type == DataType::Type::kReference) {
+          assembler->MaybeUnpoisonHeapReference(old_value);
+          assembler->MaybeUnpoisonHeapReference(new_value);
+        }
+        break;
+      default:
+        LOG(FATAL) << "Unexpected type: " << type;
+        UNREACHABLE();
+    }
+  } else {
+    if (strong) {
+      __ Bind(&loop_head);
+    }
+    EmitLoadExclusive(codegen, type, ptr, old_value, use_load_acquire);
   }
-  EmitLoadExclusive(codegen, type, ptr, old_value, use_load_acquire);
+
   __ Cmp(old_value, expected);
   if (expected2.IsValid()) {
     __ Ccmp(old_value, expected2, ZFlag, ne);
@@ -1469,13 +1514,21 @@ static void GenerateCompareAndSet(CodeGeneratorARM64* codegen,
   // If the comparison failed, the Z flag is cleared as we branch to the `cmp_failure` label.
   // If the comparison succeeded, the Z flag is set and remains set after the end of the
   // code emitted here, unless we retry the whole operation.
-  __ B(cmp_failure, ne);
-  EmitStoreExclusive(codegen, type, ptr, store_result, new_value, use_store_release);
-  if (strong) {
-    __ Cbnz(store_result, &loop_head);
+  if (cmp_failure != nullptr) {
+    __ B(cmp_failure, ne);
+  }
+
+  if (use_lse) {
+    if (!strong) {
+      __ Cset(store_result, eq);
+    }
   } else {
-    // Flip the `store_result` register to indicate success by 1 and failure by 0.
-    __ Eor(store_result, store_result, 1);
+    EmitStoreExclusive(codegen, type, ptr, store_result, new_value, use_store_release);
+    if (strong) {
+      __ Cbnz(store_result, &loop_head);
+    } else {
+      __ Eor(store_result, store_result, 1);
+    }
   }
 }
 
@@ -1570,6 +1623,7 @@ class ReadBarrierCasSlowPathARM64 : public SlowPathCodeARM64 {
                           DataType::Type::kReference,
                           order_,
                           strong_,
+                          /*use_lse=*/ false,
                           /*cmp_failure=*/ update_old_value_ ? &mark_old_value : GetExitLabel(),
                           tmp_ptr,
                           new_value_,
@@ -1644,6 +1698,7 @@ static void GenUnsafeCas(HInvoke* invoke, DataType::Type type, CodeGeneratorARM6
   vixl::aarch64::Label exit_loop_label;
   vixl::aarch64::Label* exit_loop = &exit_loop_label;
   vixl::aarch64::Label* cmp_failure = &exit_loop_label;
+  bool use_lse = codegen->ShouldUseLSE();
 
   if (type == DataType::Type::kReference && codegen->EmitReadBarrier()) {
     // We need to store the `old_value` in a non-scratch register to make sure
@@ -1671,6 +1726,9 @@ static void GenUnsafeCas(HInvoke* invoke, DataType::Type type, CodeGeneratorARM6
     cmp_failure = slow_path->GetEntryLabel();
   } else {
     old_value = temps.AcquireSameSizeAs(new_value);
+    if (use_lse) {
+      cmp_failure = nullptr;
+    }
   }
 
   __ Add(tmp_ptr, base.X(), Operand(offset));
@@ -1679,12 +1737,14 @@ static void GenUnsafeCas(HInvoke* invoke, DataType::Type type, CodeGeneratorARM6
                         type,
                         std::memory_order_seq_cst,
                         /*strong=*/ true,
+                        use_lse,
                         cmp_failure,
                         tmp_ptr,
                         new_value,
                         old_value,
                         /*store_result=*/ old_value.W(),  // Reuse `old_value` for ST*XR* result.
-                        expected);
+                        expected,
+                        /*expected2=*/ Register());
   __ Bind(exit_loop);
   __ Cset(out, eq);
 }
@@ -1788,6 +1848,121 @@ enum class GetAndUpdateOp {
   kXor
 };
 
+static void EmitLSEAdd(CodeGeneratorARM64* codegen,
+                       DataType::Type type,
+                       Register value,
+                       Register old_value,
+                       MemOperand ptr,
+                       bool acquire,
+                       bool release) {
+  MacroAssembler* masm = codegen->GetVIXLAssembler();
+  switch (type) {
+    case DataType::Type::kUint8:
+    case DataType::Type::kInt8:
+      if (acquire && release) {
+        __ Ldaddalb(value, old_value, ptr);
+      } else if (acquire) {
+        __ Ldaddab(value, old_value, ptr);
+      } else if (release) {
+        __ Ldaddlb(value, old_value, ptr);
+      } else {
+        __ Ldaddb(value, old_value, ptr);
+      }
+      break;
+    case DataType::Type::kUint16:
+    case DataType::Type::kInt16:
+      if (acquire && release) {
+        __ Ldaddalh(value, old_value, ptr);
+      } else if (acquire) {
+        __ Ldaddah(value, old_value, ptr);
+      } else if (release) {
+        __ Ldaddlh(value, old_value, ptr);
+      } else {
+        __ Ldaddh(value, old_value, ptr);
+      }
+      break;
+    case DataType::Type::kInt32:
+    case DataType::Type::kInt64:
+      if (acquire && release) {
+        __ Ldaddal(value, old_value, ptr);
+      } else if (acquire) {
+        __ Ldadda(value, old_value, ptr);
+      } else if (release) {
+        __ Ldaddl(value, old_value, ptr);
+      } else {
+        __ Ldadd(value, old_value, ptr);
+      }
+      break;
+    default:
+      LOG(FATAL) << "Unexpected type: " << type;
+      UNREACHABLE();
+  }
+}
+
+static void EmitLSESwap(CodeGeneratorARM64* codegen,
+                        DataType::Type type,
+                        Register value,
+                        Register old_value,
+                        MemOperand ptr,
+                        bool acquire,
+                        bool release) {
+  MacroAssembler* masm = codegen->GetVIXLAssembler();
+  Arm64Assembler* assembler = codegen->GetAssembler();
+  if (type == DataType::Type::kReference) {
+    assembler->MaybePoisonHeapReference(value);
+  }
+  switch (type) {
+    case DataType::Type::kBool:
+    case DataType::Type::kUint8:
+    case DataType::Type::kInt8:
+      if (acquire && release) {
+        __ Swpalb(value, old_value, ptr);
+      } else if (acquire) {
+        __ Swpab(value, old_value, ptr);
+      } else if (release) {
+        __ Swplb(value, old_value, ptr);
+      } else {
+        __ Swpb(value, old_value, ptr);
+      }
+      break;
+    case DataType::Type::kUint16:
+    case DataType::Type::kInt16:
+      if (acquire && release) {
+        __ Swpalh(value, old_value, ptr);
+      } else if (acquire) {
+        __ Swpah(value, old_value, ptr);
+      } else if (release) {
+        __ Swplh(value, old_value, ptr);
+      } else {
+        __ Swph(value, old_value, ptr);
+      }
+      break;
+    case DataType::Type::kReference:
+      FALLTHROUGH_INTENDED;
+    case DataType::Type::kInt32:
+    case DataType::Type::kInt64:
+      if (acquire && release) {
+        __ Swpal(value, old_value, ptr);
+      } else if (acquire) {
+        __ Swpa(value, old_value, ptr);
+      } else if (release) {
+        __ Swpl(value, old_value, ptr);
+      } else {
+        __ Swp(value, old_value, ptr);
+      }
+      break;
+    default:
+      LOG(FATAL) << "Unexpected type: " << type;
+      UNREACHABLE();
+  }
+
+  if (type == DataType::Type::kReference) {
+    DCHECK(!value.Is(old_value));
+    assembler->MaybeUnpoisonHeapReference(value);
+    assembler->MaybeUnpoisonHeapReference(old_value);
+  }
+}
+
 static void GenerateGetAndUpdate(CodeGeneratorARM64* codegen,
                                  GetAndUpdateOp get_and_update_op,
                                  DataType::Type load_store_type,
@@ -1829,44 +2004,72 @@ static void GenerateGetAndUpdate(CodeGeneratorARM64* codegen,
       (order == std::memory_order_release) || (order == std::memory_order_seq_cst);
   DCHECK(use_load_acquire || use_store_release);
 
-  vixl::aarch64::Label loop_label;
-  __ Bind(&loop_label);
-  EmitLoadExclusive(codegen, load_store_type, ptr, old_value_reg, use_load_acquire);
-  switch (get_and_update_op) {
-    case GetAndUpdateOp::kSet:
-      break;
-    case GetAndUpdateOp::kAddWithByteSwap:
-      // To avoid unnecessary sign extension before REV16, the caller must specify `kUint16`
-      // instead of `kInt16` and do the sign-extension explicitly afterwards.
-      DCHECK_NE(load_store_type, DataType::Type::kInt16);
-      GenerateReverseBytes(masm, load_store_type, old_value_reg, old_value_reg);
-      FALLTHROUGH_INTENDED;
-    case GetAndUpdateOp::kAdd:
-      if (arg.IsVRegister()) {
-        VRegister old_value_vreg = old_value.IsD() ? old_value.D() : old_value.S();
-        VRegister sum = temps.AcquireSameSizeAs(old_value_vreg);
-        __ Fmov(old_value_vreg, old_value_reg);
-        __ Fadd(sum, old_value_vreg, arg.IsD() ? arg.D() : arg.S());
-        __ Fmov(new_value, sum);
-      } else {
-        __ Add(new_value, old_value_reg, arg.IsX() ? arg.X() : arg.W());
-      }
-      if (get_and_update_op == GetAndUpdateOp::kAddWithByteSwap) {
-        GenerateReverseBytes(masm, load_store_type, new_value, new_value);
-      }
-      break;
-    case GetAndUpdateOp::kAnd:
-      __ And(new_value, old_value_reg, arg.IsX() ? arg.X() : arg.W());
-      break;
-    case GetAndUpdateOp::kOr:
-      __ Orr(new_value, old_value_reg, arg.IsX() ? arg.X() : arg.W());
-      break;
-    case GetAndUpdateOp::kXor:
-      __ Eor(new_value, old_value_reg, arg.IsX() ? arg.X() : arg.W());
-      break;
+  if (codegen->ShouldUseLSE() &&
+      (get_and_update_op == GetAndUpdateOp::kAdd || get_and_update_op == GetAndUpdateOp::kSet) &&
+      !arg.IsVRegister()) {
+    DCHECK(arg.IsX() || arg.IsW());
+    Register arg_reg = arg.IsX() ? arg.X() : arg.W();
+    switch (get_and_update_op) {
+      case GetAndUpdateOp::kAdd:
+        EmitLSEAdd(codegen,
+                   load_store_type,
+                   arg_reg,
+                   old_value_reg,
+                   MemOperand(ptr),
+                   use_load_acquire,
+                   use_store_release);
+        break;
+      case GetAndUpdateOp::kSet:
+        EmitLSESwap(codegen,
+                    load_store_type,
+                    arg_reg,
+                    old_value_reg,
+                    MemOperand(ptr),
+                    use_load_acquire,
+                    use_store_release);
+        break;
+      default:
+        LOG(FATAL) << "Unexpected LSE path for GetAndUpdateOp.";
+        UNREACHABLE();
+    }
+  } else {
+    vixl::aarch64::Label loop_label;
+    __ Bind(&loop_label);
+    EmitLoadExclusive(codegen, load_store_type, ptr, old_value_reg, use_load_acquire);
+    switch (get_and_update_op) {
+      case GetAndUpdateOp::kSet:
+        break;
+      case GetAndUpdateOp::kAddWithByteSwap:
+        DCHECK_NE(load_store_type, DataType::Type::kInt16);
+        GenerateReverseBytes(masm, load_store_type, old_value_reg, old_value_reg);
+        FALLTHROUGH_INTENDED;
+      case GetAndUpdateOp::kAdd:
+        if (arg.IsVRegister()) {
+          VRegister old_value_vreg = old_value.IsD() ? old_value.D() : old_value.S();
+          VRegister sum = temps.AcquireSameSizeAs(old_value_vreg);
+          __ Fmov(old_value_vreg, old_value_reg);
+          __ Fadd(sum, old_value_vreg, arg.IsD() ? arg.D() : arg.S());
+          __ Fmov(new_value, sum);
+        } else {
+          __ Add(new_value, old_value_reg, arg.IsX() ? arg.X() : arg.W());
+        }
+        if (get_and_update_op == GetAndUpdateOp::kAddWithByteSwap) {
+          GenerateReverseBytes(masm, load_store_type, new_value, new_value);
+        }
+        break;
+      case GetAndUpdateOp::kAnd:
+        __ And(new_value, old_value_reg, arg.IsX() ? arg.X() : arg.W());
+        break;
+      case GetAndUpdateOp::kOr:
+        __ Orr(new_value, old_value_reg, arg.IsX() ? arg.X() : arg.W());
+        break;
+      case GetAndUpdateOp::kXor:
+        __ Eor(new_value, old_value_reg, arg.IsX() ? arg.X() : arg.W());
+        break;
+    }
+    EmitStoreExclusive(codegen, load_store_type, ptr, store_result, new_value, use_store_release);
+    __ Cbnz(store_result, &loop_label);
   }
-  EmitStoreExclusive(codegen, load_store_type, ptr, store_result, new_value, use_store_release);
-  __ Cbnz(store_result, &loop_label);
 }
 
 static void CreateUnsafeGetAndUpdateLocations(ArenaAllocator* allocator,
@@ -5397,6 +5600,7 @@ static void GenerateVarHandleCompareAndSetOrExchange(HInvoke* invoke,
   vixl::aarch64::Label* exit_loop = &exit_loop_label;
   vixl::aarch64::Label* cmp_failure = &exit_loop_label;
 
+  bool use_lse = codegen->ShouldUseLSE();
   if (value_type == DataType::Type::kReference && codegen->EmitReadBarrier()) {
     // The `old_value_temp` is used first for the marked `old_value` and then for the unmarked
     // reloaded old value for subsequent CAS in the slow path. It cannot be a scratch register.
@@ -5423,23 +5627,29 @@ static void GenerateVarHandleCompareAndSetOrExchange(HInvoke* invoke,
     codegen->AddSlowPath(rb_slow_path);
     exit_loop = rb_slow_path->GetExitLabel();
     cmp_failure = rb_slow_path->GetEntryLabel();
+  } else if (use_lse) {
+    cmp_failure = nullptr;
   }
 
   GenerateCompareAndSet(codegen,
                         cas_type,
                         order,
                         strong,
+                        use_lse,
                         cmp_failure,
                         tmp_ptr,
                         new_value_reg,
                         old_value,
                         store_result,
-                        expected_reg);
+                        expected_reg,
+                        /*expected2=*/ Register());
   __ Bind(exit_loop);
 
   if (return_success) {
     if (strong) {
       __ Cset(out.W(), eq);
+    } else if (use_lse && cmp_failure == nullptr) {
+      DCHECK(store_result.Is(out));
     } else {
       // On success, the Z flag is set and the store result is 1, see GenerateCompareAndSet().
       // On failure, either the Z flag is clear or the store result is 0.
