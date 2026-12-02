@@ -45,6 +45,8 @@ enum class StringCompressionFlag : uint32_t {
     kUncompressed = 1u
 };
 
+static constexpr char kBadUtf8ReplacementChar = '?';
+
 // C++ mirror of java.lang.String
 class MANAGED String final : public Object {
  public:
@@ -145,6 +147,14 @@ class MANAGED String final : public Object {
                                                          int32_t offset,
                                                          int32_t high_byte,
                                                          gc::AllocatorType allocator_type)
+      REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!Roles::uninterruptible_);
+
+  template <bool kIsInstrumented = true>
+  ALWAYS_INLINE static ObjPtr<String> AllocAsciiFromByteArray(Thread* self,
+                                                              int32_t byte_length,
+                                                              Handle<ByteArray> array,
+                                                              int32_t offset,
+                                                              gc::AllocatorType allocator_type)
       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!Roles::uninterruptible_);
 
   template <bool kIsInstrumented = true>
@@ -251,6 +261,8 @@ class MANAGED String final : public Object {
 
   template<typename MemoryType>
   static bool AllASCII(const MemoryType* chars, const int length);
+
+  ALWAYS_INLINE static size_t CountLeadingAscii(const uint8_t* bytes, size_t length);
 
   static bool DexFileStringAllASCII(const char* chars, const int length);
 

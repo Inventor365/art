@@ -71,9 +71,7 @@ class SetStringCountAndBytesVisitor {
     const uint8_t* const src = reinterpret_cast<uint8_t*>(src_array_->GetData()) + offset_;
     if (string->IsCompressed()) {
       uint8_t* valueCompressed = string->GetValueCompressed();
-      for (int i = 0; i < length; i++) {
-        valueCompressed[i] = (src[i] & 0xFF);
-      }
+      memcpy(valueCompressed, src, length * sizeof(uint8_t));
     } else {
       uint16_t* value = string->GetValue();
       for (int i = 0; i < length; i++) {
@@ -87,6 +85,39 @@ class SetStringCountAndBytesVisitor {
   Handle<ByteArray> src_array_;
   const int32_t offset_;
   const int32_t high_byte_;
+};
+
+class SetStringCountAndCheckedAsciiBytesVisitor {
+ public:
+  SetStringCountAndCheckedAsciiBytesVisitor(int32_t count,
+                                            Handle<ByteArray> src_array,
+                                            int32_t offset)
+      : count_(count), src_array_(src_array), offset_(offset) {}
+
+  void operator()(ObjPtr<Object> obj, [[maybe_unused]] size_t usable_size) const
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    ObjPtr<String> string = ObjPtr<String>::DownCast(obj);
+    string->SetCount(count_);
+    DCHECK(string->IsCompressed());
+    int32_t length = String::GetLengthFromCount(count_);
+    const uint8_t* const src = reinterpret_cast<uint8_t*>(src_array_->GetData()) + offset_;
+    uint8_t* valueCompressed = string->GetValueCompressed();
+    memcpy(valueCompressed, src, length * sizeof(uint8_t));
+    const size_t ascii_len = String::CountLeadingAscii(valueCompressed, length);
+    if (UNLIKELY(ascii_len != static_cast<size_t>(length))) {
+      static_assert(String::IsASCII(kBadUtf8ReplacementChar));
+      for (size_t i = ascii_len; i < static_cast<size_t>(length); i++) {
+        if (!String::IsASCII(valueCompressed[i])) {
+          valueCompressed[i] = kBadUtf8ReplacementChar;
+        }
+      }
+    }
+  }
+
+ private:
+  const int32_t count_;
+  Handle<ByteArray> src_array_;
+  const int32_t offset_;
 };
 
 // Sets string count and value in the allocation code path to ensure it is guarded by a CAS.
@@ -257,6 +288,20 @@ inline ObjPtr<String> String::AllocFromByteArray(Thread* self,
       (high_byte == 0 || byte_length == 0);
   const int32_t length_with_flag = String::GetFlaggedCount(byte_length, compressible);
   SetStringCountAndBytesVisitor visitor(length_with_flag, array, offset, high_byte << 8);
+  return Alloc<kIsInstrumented>(self, length_with_flag, allocator_type, visitor);
+}
+
+template <bool kIsInstrumented>
+inline ObjPtr<String> String::AllocAsciiFromByteArray(Thread* self,
+                                                      int32_t byte_length,
+                                                      Handle<ByteArray> array,
+                                                      int32_t offset,
+                                                      gc::AllocatorType allocator_type) {
+  DCHECK(kUseStringCompression);
+  DCHECK(String::AllASCII<uint8_t>(reinterpret_cast<uint8_t*>(array->GetData()) + offset,
+                                   byte_length));
+  const int32_t length_with_flag = String::GetFlaggedCount(byte_length, /*compressible=*/ true);
+  SetStringCountAndCheckedAsciiBytesVisitor visitor(length_with_flag, array, offset);
   return Alloc<kIsInstrumented>(self, length_with_flag, allocator_type, visitor);
 }
 
