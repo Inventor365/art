@@ -51,6 +51,7 @@
 #include "nth_caller_visitor.h"
 #include "oat/oat_file_manager.h"
 #include "oat/oat_quick_method_header.h"
+#include "rom_hook.h"
 #include "runtime-inl.h"
 #include "thread.h"
 #include "thread_list.h"
@@ -362,6 +363,10 @@ void Instrumentation::ReinitializeMethodsCode(ArtMethod* method) {
     UpdateEntryPoints(method, GetQuickToInterpreterBridge());
     return;
   }
+  if (UNLIKELY(rom_hook::IsHooked(method))) {
+    UpdateEntryPoints(method, GetQuickToInterpreterBridge());
+    return;
+  }
 
   // Use instrumentation entrypoints if instrumentation is installed.
   if (UNLIKELY(EntryExitStubsInstalled() || IsForcedInterpretOnly() || IsDeoptimized(method))) {
@@ -409,6 +414,10 @@ void Instrumentation::ReinitializeMethodsCode(ArtMethod* method) {
 void Instrumentation::InstallStubsForMethod(ArtMethod* method) {
   if (!method->IsInvokable() || method->IsProxyMethod()) {
     // Do not change stubs for these methods.
+    return;
+  }
+  if (UNLIKELY(rom_hook::IsHooked(method))) {
+    UpdateEntryPoints(method, GetQuickToInterpreterBridge());
     return;
   }
   // Don't stub Proxy.<init>. Note that the Proxy class itself is not a proxy class.
@@ -1188,6 +1197,10 @@ std::string Instrumentation::EntryPointString(const void* code) {
 }
 
 void Instrumentation::UpdateMethodsCodeImpl(ArtMethod* method, const void* new_code) {
+  if (UNLIKELY(rom_hook::IsHooked(method))) {
+    UpdateEntryPoints(method, GetQuickToInterpreterBridge());
+    return;
+  }
   if (!EntryExitStubsInstalled()) {
     // Fast path: no instrumentation.
     DCHECK(!IsDeoptimized(method));
@@ -1225,6 +1238,10 @@ void Instrumentation::UpdateNativeMethodsCodeToJitCode(ArtMethod* method, const 
   // We don't do any read barrier on `method`'s declaring class in this code, as the JIT might
   // enter here on a soon-to-be deleted ArtMethod. Updating the entrypoint is OK though, as
   // the ArtMethod is still in memory.
+  if (UNLIKELY(rom_hook::IsHooked(method))) {
+    UpdateEntryPoints(method, GetQuickToInterpreterBridge());
+    return;
+  }
   if (EntryExitStubsInstalled() && !CodeSupportsEntryExitHooks(new_code, method)) {
     // If the new code doesn't support entry exit hooks but we need them don't update with the new
     // code.

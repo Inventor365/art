@@ -30,6 +30,7 @@
 #include "jvalue-inl.h"
 #include "mirror/string-inl.h"
 #include "nativehelper/scoped_local_ref.h"
+#include "rom_hook.h"
 #include "scoped_thread_state_change-inl.h"
 #include "shadow_frame-inl.h"
 #include "stack.h"
@@ -276,6 +277,12 @@ static inline JValue Execute(
       self->AssertNoPendingException();
     }
     ArtMethod *method = shadow_frame.GetMethod();
+    if (UNLIKELY(rom_hook::IsActive())) {
+      JValue hook_result;
+      if (rom_hook::TryDispatchHook(self, method, shadow_frame, &hook_result)) {
+        return hook_result;
+      }
+    }
 
     // If we can continue in JIT and have JITed code available execute JITed code.
     if (!stay_in_interpreter &&
